@@ -1,6 +1,7 @@
 import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import { Pool } from "pg";
 import pino from "pino";
+import { createServiceAuthorizer } from "./service-auth";
 import { createTracing } from "./telemetry";
 
 export const serviceName = "fraud-engine-api";
@@ -35,6 +36,7 @@ export function createPool(databaseUrl: string) {
 
 export function createRuntime(env: NodeJS.ProcessEnv) {
   const config = loadConfig(env);
+  const authorizeService = createServiceAuthorizer(env, serviceName);
   const logger = pino({
     base: {
       service: serviceName,
@@ -60,6 +62,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     config,
     logger,
     tracer: tracing.tracer,
+    authorizeService,
     checkReadiness: () => pool.query("SELECT 1"),
     async close() {
       await pool.end();
