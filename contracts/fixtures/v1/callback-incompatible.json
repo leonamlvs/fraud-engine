@@ -12,5 +12,6 @@
   "status": "ERROR",
   "decision": "APPROVE",
   "decisionVersion": 2,
-  "reasonCodes": ["RISK_APPROVED"]
+  "reasonCodes": ["RISK_APPROVED"],
+  "occurredAt": "2026-11-30T20:00:00Z"
 }

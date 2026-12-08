@@ -420,9 +420,14 @@
             },
             "type": {
               "const": "risk.decision.v1"
+            },
+            "occurredAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
             }
           },
-          "required": ["schemaVersion", "eventId", "type"],
+          "required": ["schemaVersion", "eventId", "type", "occurredAt"],
           "type": "object"
         }
       ],

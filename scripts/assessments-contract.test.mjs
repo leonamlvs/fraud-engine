@@ -4,6 +4,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import SwaggerParser from "@apidevtools/swagger-parser";
 import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 
 const root = new URL("../contracts/", import.meta.url);
 const read = (name) => readFileSync(new URL(name, root), "utf8");
@@ -12,6 +13,7 @@ const specPath = "openapi/v1/assessments.openapi.json";
 const spec = JSON.parse(read(specPath));
 const schema = JSON.parse(read("openapi/v1/assessments.schema.json"));
 const ajv = new Ajv2020({ strict: true });
+addFormats(ajv, ["date-time"]);
 ajv.addSchema(schema);
 const validate = (name) =>
   ajv.compile({ $ref: schema.$id + "#/$defs/" + name });
@@ -147,5 +149,13 @@ test("callback fixtures enforce result state, reason and public fields", () => {
     false,
   );
   assert.equal(callback({ ...cancelled, decisionVersion: 0 }), false);
+  assert.equal(
+    callback({ ...cancelled, occurredAt: "2026-02-31T20:00:00Z" }),
+    false,
+  );
+  assert.equal(
+    callback({ ...cancelled, occurredAt: "2026-11-30T17:00:00-03:00" }),
+    false,
+  );
   assert.equal(callback({ ...cancelled, internalScore: 90 }), false);
 });
