@@ -13,10 +13,11 @@
   "scripts": {
     "build": "tsc -p apps/api/tsconfig.build.json",
     "lint": "eslint apps/api",
-    "format": "prettier --check apps/api .github compose.yaml package.json vitest.config.ts eslint.config.mjs",
+    "format": "prettier --check apps/api .github infra scripts compose.yaml package.json vitest.config.ts eslint.config.mjs",
     "typecheck": "tsc --noEmit -p apps/api/tsconfig.json",
     "test": "vitest run --exclude '**/*.integration.test.ts'",
     "test:integration": "vitest run apps/api/test/readiness.integration.test.ts",
+    "test:identity": "node --test scripts/identity-smoke.mjs",
     "start": "node --env-file-if-exists=.env apps/api/dist/main.js"
   },
   "devDependencies": {
