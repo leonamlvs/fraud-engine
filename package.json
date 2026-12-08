@@ -1,0 +1,35 @@
+{
+  "name": "fraud-engine",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "npm@11.21.3",
+  "engines": {
+    "node": "24.23.0",
+    "npm": "11.21.3"
+  },
+  "workspaces": [
+    "apps/api"
+  ],
+  "scripts": {
+    "build": "tsc -p apps/api/tsconfig.build.json",
+    "lint": "eslint apps/api",
+    "format": "prettier --check apps/api .github compose.yaml package.json vitest.config.ts eslint.config.mjs",
+    "typecheck": "tsc --noEmit -p apps/api/tsconfig.json",
+    "test": "vitest run --exclude '**/*.integration.test.ts'",
+    "test:integration": "vitest run apps/api/test/readiness.integration.test.ts",
+    "start": "node --env-file-if-exists=.env apps/api/dist/main.js"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.4",
+    "@types/pg": "8.23.1",
+    "@types/supertest": "7.2.1",
+    "eslint": "10.16.0",
+    "prettier": "3.10.2",
+    "supertest": "7.3.2",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0",
+    "vitest": "5.1.2"
+  }
+}

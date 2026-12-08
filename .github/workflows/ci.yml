@@ -1,0 +1,44 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main, feature/m0.1-standalone-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run format
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Test readiness with PostgreSQL
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export DATABASE_URL="postgresql://fraud_engine:${POSTGRES_PASSWORD}@127.0.0.1:5542/fraud_engine"
+          cleanup() {
+            if [[ -n "${api_pid:-}" ]]; then
+              kill -TERM "$api_pid" 2>/dev/null || true
+              wait "$api_pid" || true
+            fi
+            docker compose down --volumes
+          }
+          trap cleanup EXIT
+          docker compose up -d --wait --wait-timeout 60 postgres
+          npm run test:integration
+          node apps/api/dist/main.js &
+          api_pid=$!
+          curl --fail --silent --show-error --retry 8 --retry-connrefused \
+            --retry-delay 1 --max-time 3 http://127.0.0.1:3002/health/ready
