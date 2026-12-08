@@ -18,6 +18,7 @@
     "test": "vitest run --exclude '**/*.integration.test.ts'",
     "test:integration": "vitest run apps/api/test/readiness.integration.test.ts",
     "test:identity": "node --test scripts/identity-smoke.mjs",
+    "test:service-auth": "vitest run apps/api/test/service-auth.integration.test.ts",
     "start": "node --env-file-if-exists=.env apps/api/dist/main.js"
   },
   "devDependencies": {
