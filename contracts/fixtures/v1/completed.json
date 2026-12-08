@@ -1,0 +1,13 @@
+{
+  "assessmentId": "assessment-001",
+  "requestId": "req-001",
+  "externalOrderId": "order-001",
+  "orderVersion": 1,
+  "tenantId": "tenant-001",
+  "demoSessionId": null,
+  "demoGenerationId": null,
+  "status": "COMPLETED",
+  "decision": "APPROVE",
+  "decisionVersion": 2,
+  "reasonCodes": ["RISK_APPROVED"]
+}

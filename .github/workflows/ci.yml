@@ -22,6 +22,7 @@ jobs:
       - run: npm run format
       - run: npm run typecheck
       - run: npm test
+      - run: npm run test:contracts
       - run: npm run build
       - name: Test readiness with PostgreSQL
         run: |

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "eventId": "event-2",
+  "type": "risk.decision.v1",
+  "assessmentId": "assessment-001",
+  "requestId": "req-001",
+  "externalOrderId": "order-001",
+  "orderVersion": 1,
+  "tenantId": "tenant-001",
+  "demoSessionId": "session-001",
+  "demoGenerationId": 1,
+  "status": "CANCELLED",
+  "decision": null,
+  "decisionVersion": 2,
+  "reasonCodes": ["ASSESSMENT_CANCELLED"]
+}

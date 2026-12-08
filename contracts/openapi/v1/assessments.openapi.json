@@ -1,0 +1,610 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Fraud Engine Assessments",
+    "version": "1.0.0",
+    "description": "Owner contract for asynchronous acceptance and authorized recovery. Endpoints are planned; this contract ships independently from runtime."
+  },
+  "paths": {
+    "/v1/assessments": {
+      "post": {
+        "operationId": "createAssessment",
+        "summary": "Accept an assessment",
+        "description": "The same requestId, version and canonical payload return the same assessment. An additional equivalent key is persisted before responding. A conflicting key or payload returns 409.",
+        "security": [
+          {
+            "serviceOAuth": ["assessments:write"]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Stable key within the registered integration and authorized context.",
+            "required": true,
+            "schema": {
+              "$ref": "./assessments.schema.json#/$defs/Identifier"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          },
+          {
+            "$ref": "#/components/parameters/DemoContext"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./assessments.schema.json#/$defs/CreateAssessment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted or idempotently recovered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./assessments.schema.json#/$defs/Accepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, body, version or pagination keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "INVALID_REQUEST"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "UNAUTHENTICATED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not authorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "FORBIDDEN"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting key or commercial snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_CONFLICT"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request size exceeds the limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "PAYLOAD_TOO_LARGE"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Assessment capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_CAPACITY_EXCEEDED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Assessment service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_UNAVAILABLE"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getAssessmentByOrderVersion",
+        "summary": "Recover an assessment by commercial version",
+        "security": [
+          {
+            "serviceOAuth": ["assessments:read"]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "externalOrderId",
+            "in": "query",
+            "description": "Commercial order identifier.",
+            "required": true,
+            "schema": {
+              "$ref": "./assessments.schema.json#/$defs/Identifier"
+            }
+          },
+          {
+            "name": "orderVersion",
+            "in": "query",
+            "description": "Commercial snapshot version.",
+            "required": true,
+            "schema": {
+              "$ref": "./assessments.schema.json#/$defs/PositiveInteger"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          },
+          {
+            "$ref": "#/components/parameters/DemoContext"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest persisted result in the authorized context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./assessments.schema.json#/$defs/AssessmentView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, body, version or pagination keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "INVALID_REQUEST"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "UNAUTHENTICATED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not authorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "FORBIDDEN"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No assessment visible in the authorized context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_NOT_FOUND"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Assessment capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_CAPACITY_EXCEEDED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Assessment service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_UNAVAILABLE"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/assessments/{id}": {
+      "get": {
+        "operationId": "getAssessmentById",
+        "summary": "Read an assessment by ID",
+        "security": [
+          {
+            "serviceOAuth": ["assessments:read"]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Assessment identifier.",
+            "required": true,
+            "schema": {
+              "$ref": "./assessments.schema.json#/$defs/Identifier"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          },
+          {
+            "$ref": "#/components/parameters/DemoContext"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest persisted result in the authorized context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./assessments.schema.json#/$defs/AssessmentView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, body, version or pagination keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "INVALID_REQUEST"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "UNAUTHENTICATED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not authorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "FORBIDDEN"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No assessment visible in the authorized context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_NOT_FOUND"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Assessment capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_CAPACITY_EXCEEDED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Assessment service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "./assessments.schema.json#/$defs/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "ASSESSMENT_UNAVAILABLE"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceOAuth": {
+        "type": "oauth2",
+        "description": "Client credentials issued by the configured Keycloak realm for audience fraud-engine-api. Integration identity and tenant are resolved by the server.",
+        "flows": {
+          "clientCredentials": {
+            "tokenUrl": "/realms/fraud-engine-local/protocol/openid-connect/token",
+            "scopes": {
+              "assessments:read": "Read assessments in the authorized context.",
+              "assessments:write": "Create assessments in the authorized context."
+            }
+          }
+        }
+      }
+    },
+    "parameters": {
+      "Traceparent": {
+        "name": "traceparent",
+        "in": "header",
+        "description": "W3C trace context; excluded from the canonical payload.",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "DemoContext": {
+        "name": "X-Demo-Context",
+        "in": "header",
+        "description": "Required only when demo traffic is enabled. Signed grant bound to tenant, service, audience, scope, session and generation.",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "maxLength": 8192
+        }
+      }
+    },
+    "schemas": {
+      "RiskCallback": {
+        "$ref": "./assessments.schema.json#/$defs/RiskCallback"
+      }
+    }
+  }
+}

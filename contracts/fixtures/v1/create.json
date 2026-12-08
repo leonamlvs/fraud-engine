@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "requestId": "req-001",
+  "externalOrderId": "order-001",
+  "orderVersion": 1,
+  "currency": "BRL",
+  "totalMinor": 14990,
+  "customerRef": "synthetic-customer-01",
+  "payments": [
+    {
+      "paymentId": "pix-1",
+      "method": "PIX",
+      "amountMinor": 4990
+    },
+    {
+      "paymentId": "card-1",
+      "method": "CARD",
+      "amountMinor": 10000,
+      "instrumentRef": "synthetic-card-01"
+    }
+  ],
+  "context": {
+    "deviceRef": "synthetic-device-01",
+    "regionCode": "BR-SP"
+  }
+}
