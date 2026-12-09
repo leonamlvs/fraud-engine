@@ -245,8 +245,8 @@ test("a failed initial effect rolls back the key and the receipt", async () => {
   const work = effect(input);
   const failure = new Error("failure after writing acceptance effect");
   await expect(
-    acceptAssessment(runtime, input, async (transaction, receipt) => {
-      await work(transaction, receipt);
+    acceptAssessment(runtime, input, async (transaction, receipt, scope) => {
+      await work(transaction, receipt, scope);
       throw failure;
     }),
   ).rejects.toBe(failure);
@@ -287,7 +287,7 @@ test("the same key is independent across tenants, integrations, sessions and gen
   const current = await acceptAssessment(
     runtime,
     { ...input, demo: { ...demo, generation: 2 } },
-    async (transaction, receipt) => {
+    async (transaction, receipt, scope) => {
       for (const table of [
         "public.assessment_acceptance",
         "public.idempotency_record",
@@ -296,7 +296,7 @@ test("the same key is independent across tenants, integrations, sessions and gen
           receipt.assessmentId,
         ]);
       }
-      await work(transaction, receipt);
+      await work(transaction, receipt, scope);
     },
   );
 

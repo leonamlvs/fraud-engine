@@ -44,6 +44,7 @@ jobs:
           TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:tenant
           TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:session
           TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:assessment-acceptance
+          TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:messaging
           npm run test:integration
           node apps/api/dist/main.js &
           api_pid=$!

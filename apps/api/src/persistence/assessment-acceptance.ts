@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Knex } from "knex";
-import { withReadyDemoGeneration } from "./demo-session";
-import { withTenantTransaction } from "./tenant-context";
+import {
+  type IntegrationScope,
+  type IntegrationScopeColumns,
+  withIntegrationTransaction,
+} from "./integration-scope";
 
 type ValidatedAssessment = Readonly<{
   schemaVersion: 1;
@@ -26,14 +29,12 @@ type ValidatedAssessment = Readonly<{
   }>;
 }>;
 
-type AssessmentRequest = Readonly<{
-  tenantId: string;
-  integrationId: string;
-  demo: Readonly<{ sessionId: string; generation: number }> | null;
-  payload: ValidatedAssessment;
-  idempotencyKey: string;
-  expiresAt: Date;
-}>;
+type AssessmentRequest = IntegrationScope &
+  Readonly<{
+    payload: ValidatedAssessment;
+    idempotencyKey: string;
+    expiresAt: Date;
+  }>;
 
 type AcceptanceRow = {
   assessment_id: string;
@@ -43,7 +44,6 @@ type AcceptanceRow = {
 };
 
 type Acceptance = Readonly<{ assessmentId: string; acceptedAt: Date }>;
-const standaloneSession = "00000000-0000-0000-0000-000000000000";
 
 export class AssessmentIdempotencyConflict extends Error {
   constructor() {
@@ -85,36 +85,28 @@ export function acceptAssessment(
   onAccepted: (
     transaction: Knex.Transaction,
     acceptance: Acceptance,
+    scope: IntegrationScopeColumns,
   ) => Promise<void>,
 ): Promise<Acceptance> {
-  const { tenantId, integrationId, demo, payload, idempotencyKey, expiresAt } =
-    request;
-  const identity = {
-    tenant_id: tenantId,
-    session_id: demo?.sessionId ?? standaloneSession,
-    generation: demo?.generation ?? 0,
-    integration_id: integrationId,
-  };
-  const version = {
-    ...identity,
-    external_order_id: payload.externalOrderId,
-    order_version: payload.orderVersion,
-  };
-  type StoredAcceptance = AcceptanceRow & typeof version & { expires_at: Date };
-  const key = {
-    ...identity,
-    operation: "assessment.create",
-    key: idempotencyKey,
-  };
+  const { payload, idempotencyKey, expiresAt } = request;
   const hash = canonicalHash(payload);
 
-  async function accept(transaction: Knex.Transaction) {
-    await transaction.raw(
-      `SELECT set_config('fraud.session_id', ?, true),
-              set_config('fraud.generation', ?, true),
-              set_config('fraud.integration_id', ?, true)`,
-      [identity.session_id, String(identity.generation), integrationId],
-    );
+  async function accept(
+    transaction: Knex.Transaction,
+    identity: IntegrationScopeColumns,
+  ) {
+    const version = {
+      ...identity,
+      external_order_id: payload.externalOrderId,
+      order_version: payload.orderVersion,
+    };
+    type StoredAcceptance = AcceptanceRow &
+      typeof version & { expires_at: Date };
+    const key = {
+      ...identity,
+      operation: "assessment.create",
+      key: idempotencyKey,
+    };
 
     const columns = [
       "assessment_id",
@@ -175,11 +167,9 @@ export function acceptAssessment(
       assessmentId: record.assessment_id,
       acceptedAt: record.accepted_at,
     };
-    if (created) await onAccepted(transaction, acceptance);
+    if (created) await onAccepted(transaction, acceptance, identity);
     return acceptance;
   }
 
-  return demo
-    ? withReadyDemoGeneration(db, { tenantId, ...demo }, accept)
-    : withTenantTransaction(db, tenantId, accept);
+  return withIntegrationTransaction(db, request, accept);
 }
