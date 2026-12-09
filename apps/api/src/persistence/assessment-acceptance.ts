@@ -6,7 +6,7 @@ import {
   withIntegrationTransaction,
 } from "./integration-scope";
 
-type ValidatedAssessment = Readonly<{
+export type ValidatedAssessment = Readonly<{
   schemaVersion: 1;
   requestId: string;
   externalOrderId: string;
@@ -83,6 +83,11 @@ export function acceptAssessment(
   db: Knex,
   request: AssessmentRequest,
   onAccepted: (
+    transaction: Knex.Transaction,
+    acceptance: Acceptance,
+    scope: IntegrationScopeColumns,
+  ) => Promise<void>,
+  onReplay?: (
     transaction: Knex.Transaction,
     acceptance: Acceptance,
     scope: IntegrationScopeColumns,
@@ -168,6 +173,7 @@ export function acceptAssessment(
       acceptedAt: record.accepted_at,
     };
     if (created) await onAccepted(transaction, acceptance, identity);
+    else await onReplay?.(transaction, acceptance, identity);
     return acceptance;
   }
 

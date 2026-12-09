@@ -50,5 +50,5 @@ jobs:
           api_pid=$!
           curl --fail --silent --show-error --retry 8 --retry-connrefused \
             --retry-delay 1 --max-time 3 http://127.0.0.1:3002/health/ready
-      - name: Test local OIDC with Keycloak
+      - name: Test authenticated assessment API with Keycloak and PostgreSQL
         run: bash scripts/check-local-identity.sh
