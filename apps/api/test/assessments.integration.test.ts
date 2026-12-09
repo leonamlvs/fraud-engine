@@ -1,0 +1,596 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import knex, { type Knex } from "knex";
+import request from "supertest";
+import type { INestApplication } from "@nestjs/common";
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
+import { createApp } from "../src/app";
+import { demoTenants, initialPolicy } from "../src/assessments/policy-v1";
+import {
+  acceptAssessment,
+  type ValidatedAssessment,
+} from "../src/persistence/assessment-acceptance";
+import type { IntegrationScope } from "../src/persistence/integration-scope";
+import { createRuntime } from "../src/runtime";
+
+const base = "/v1/assessments";
+const issuer = `http://127.0.0.1:${process.env.KEYCLOAK_PORT ?? "8182"}/realms/fraud-engine-local`;
+const clientA = "fraud-engine-service-a";
+const clientB = "fraud-engine-service-b";
+const scopeA = {
+  tenantId: demoTenants.a,
+  integrationId: "assessment-test-a-" + randomUUID(),
+  demo: null,
+};
+const scopeB = {
+  tenantId: demoTenants.b,
+  integrationId: "assessment-test-b-" + randomUUID(),
+  demo: null,
+};
+let runtime: ReturnType<typeof createRuntime>;
+let app: INestApplication;
+let api: ReturnType<typeof request>;
+let admin: Knex;
+let appDb: Knex;
+let directory: string;
+let grantsFile: string;
+let tokens: {
+  a: string;
+  b: string;
+  read: string;
+  write: string;
+  wrongAudience: string;
+};
+let grants: {
+  clientId: string;
+  subject: string;
+  tenantId: string;
+  integrationId: string;
+}[];
+
+async function token(
+  clientId: string,
+  secret: string | undefined,
+  scope: string,
+) {
+  assert(secret, "Disposable Keycloak credentials are required");
+  const response = await fetch(issuer + "/protocol/openid-connect/token", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: secret,
+      grant_type: "client_credentials",
+      scope,
+    }),
+  });
+  assert.equal(response.status, 200);
+  const result = (await response.json()) as { access_token?: string };
+  assert(result.access_token);
+  return result.access_token;
+}
+
+function subject(token: string) {
+  const encoded = token.split(".")[1];
+  assert(encoded);
+  const claim = JSON.parse(Buffer.from(encoded, "base64url").toString()) as {
+    sub: string;
+  };
+  assert(claim.sub);
+  return claim.sub;
+}
+
+beforeAll(async () => {
+  const appUrl = process.env.ASSESSMENT_HTTP_DATABASE_URL;
+  const adminUrl = process.env.ASSESSMENT_HTTP_ADMIN_URL;
+  assert(
+    appUrl && adminUrl,
+    "Disposable PostgreSQL runtime and migration URLs are required",
+  );
+  for (const url of [appUrl, adminUrl])
+    assert(["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname));
+  admin = knex({ client: "pg", connection: adminUrl });
+  appDb = knex({ client: "pg", connection: appUrl });
+  directory = await mkdtemp(join(tmpdir(), "fe-assessments-"));
+  grantsFile = join(directory, "grants.json");
+  const secretA = process.env.KEYCLOAK_SERVICE_A_SECRET;
+  const secretB = process.env.KEYCLOAK_SERVICE_B_SECRET;
+  const [a, b, read, write, wrongAudience] = await Promise.all([
+    token(
+      clientA,
+      secretA,
+      "identity-audience assessments:read assessments:write",
+    ),
+    token(
+      clientB,
+      secretB,
+      "identity-audience assessments:read assessments:write",
+    ),
+    token(clientA, secretA, "identity-audience assessments:read"),
+    token(clientA, secretA, "identity-audience assessments:write"),
+    token(clientA, secretA, "web-audience assessments:read"),
+  ]);
+  tokens = { a, b, read, write, wrongAudience };
+  grants = [
+    {
+      clientId: clientA,
+      subject: subject(a),
+      tenantId: scopeA.tenantId,
+      integrationId: scopeA.integrationId,
+    },
+    {
+      clientId: clientB,
+      subject: subject(b),
+      tenantId: scopeB.tenantId,
+      integrationId: scopeB.integrationId,
+    },
+  ];
+  runtime = createRuntime({
+    ...process.env,
+    DATABASE_URL: appUrl,
+    SERVICE_AUTH_ISSUER: issuer,
+    SERVICE_AUTH_GRANTS_FILE: grantsFile,
+  });
+  app = await createApp(runtime);
+  api = request(app.getHttpServer());
+}, 20_000);
+
+beforeEach(() =>
+  writeFile(grantsFile, JSON.stringify(grants), { mode: 0o600 }),
+);
+
+afterAll(async () => {
+  try {
+    await app?.close();
+    await runtime?.close();
+    if (admin) {
+      await admin.transaction(async (trx) => {
+        for (const table of [
+          "outbox_delivery",
+          "outbox",
+          "assessment_result",
+          "assessment_snapshot",
+          "velocity_occurrence",
+          "idempotency_record",
+          "assessment_acceptance",
+        ]) {
+          await trx(table)
+            .whereIn("integration_id", [
+              scopeA.integrationId,
+              scopeB.integrationId,
+            ])
+            .delete();
+        }
+      });
+    }
+  } finally {
+    await Promise.all([admin?.destroy(), appDb?.destroy()]);
+    if (directory) {
+      await rm(grantsFile, { force: true });
+      await rmdir(directory);
+    }
+  }
+});
+
+function payload(customer = "synthetic-" + randomUUID()): ValidatedAssessment {
+  return {
+    schemaVersion: 1,
+    requestId: randomUUID(),
+    externalOrderId: randomUUID(),
+    orderVersion: 1,
+    customerRef: customer,
+    totalMinor: 1200,
+    currency: "BRL",
+    payments: [
+      {
+        paymentId: "card-01",
+        method: "CARD",
+        amountMinor: 1000,
+        instrumentRef: "synthetic-card-01",
+      },
+      { paymentId: "pix-01", method: "PIX", amountMinor: 200 },
+    ],
+    context: { deviceRef: "synthetic-device-01", regionCode: "BR-SP" },
+  };
+}
+
+function post(body: unknown, key = randomUUID(), token = tokens.a) {
+  return api
+    .post(base)
+    .auth(token, { type: "bearer" })
+    .set("Idempotency-Key", key)
+    .send(body as object);
+}
+
+function get(id: string, token = tokens.a) {
+  return api.get(`${base}/${id}`).auth(token, { type: "bearer" });
+}
+
+async function processPending(scope: IntegrationScope = scopeA) {
+  for (let i = 0; i < 20; i++) {
+    if (!(await runtime.assessments.runNext(scope))) return;
+  }
+  throw new Error("Assessment test queue did not drain");
+}
+
+test("HTTP rejects invalid scope, tenant overrides and malformed or oversized bodies before persistence", async () => {
+  const assessment = payload();
+  await api
+    .post(base)
+    .send(assessment)
+    .expect(401, { code: "UNAUTHENTICATED" });
+  await post(assessment, randomUUID(), tokens.read).expect(403, {
+    code: "FORBIDDEN",
+  });
+  await get(randomUUID(), tokens.write).expect(403);
+  await get(randomUUID(), tokens.wrongAudience)
+    .expect(401)
+    .expect("WWW-Authenticate", "Bearer");
+  await post(assessment).set("X-Tenant-Id", demoTenants.b).expect(403);
+  await post(assessment).set("X-Demo-Context", "unsigned").expect(403);
+  for (const invalid of [
+    { ...assessment, tenantId: demoTenants.b },
+    { ...assessment, currency: "USD" },
+    { ...assessment, totalMinor: 1201 },
+    { ...assessment, totalMinor: 1.25 },
+    { ...assessment, context: null },
+    { ...assessment, customerRef: "raw-reference" },
+    { ...assessment, context: { ...assessment.context, ordersLastHour: 0 } },
+    {
+      ...assessment,
+      payments: assessment.payments.map(({ amountMinor }) => ({
+        paymentId: "dupe",
+        method: "PIX",
+        amountMinor,
+      })),
+    },
+    {
+      ...assessment,
+      payments: [{ paymentId: "card", method: "CARD", amountMinor: 1200 }],
+    },
+  ]) {
+    await post(invalid).expect(400, { code: "INVALID_REQUEST" });
+  }
+  await api
+    .post(base)
+    .auth(tokens.a, { type: "bearer" })
+    .set("Content-Type", "application/json")
+    .send('{"schemaVersion":')
+    .expect(400, { code: "INVALID_REQUEST" });
+  await post({ ...assessment, padding: "x".repeat(16 * 1024) }).expect(413, {
+    code: "PAYLOAD_TOO_LARGE",
+  });
+  expect(
+    await admin("assessment_acceptance").where(
+      "external_order_id",
+      assessment.externalOrderId,
+    ),
+  ).toHaveLength(0);
+});
+
+test("acceptance and additional keys remain stable across repeats and authorization scopes", async () => {
+  const assessment = payload();
+  const key = randomUUID();
+  const additional = randomUUID();
+  const first = await post(assessment, key).expect(202);
+  const id = first.body.assessmentId as string;
+  expect(first.body).toMatchObject({
+    status: "RECEIVED",
+    tenantId: demoTenants.a,
+    requestId: assessment.requestId,
+    demoSessionId: null,
+    demoGenerationId: null,
+    orderVersion: 1,
+  });
+  const reordered = {
+    ...assessment,
+    payments: [...assessment.payments].reverse(),
+  };
+  const equivalents = await Promise.all([
+    post(reordered, additional).expect(202),
+    post(assessment).expect(202),
+  ]);
+  for (const reply of equivalents) expect(reply.body).toEqual(first.body);
+  await post(assessment, additional).expect(202, first.body);
+  await post({ ...assessment, requestId: randomUUID() }, key).expect(409, {
+    code: "ASSESSMENT_CONFLICT",
+  });
+  await post(payload(), additional).expect(409);
+  await get(id)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body).toMatchObject({
+        status: "RECEIVED",
+        decision: null,
+        decisionVersion: null,
+        reasonCodes: [],
+      });
+    });
+  await get(id, tokens.b).expect(404, { code: "ASSESSMENT_NOT_FOUND" });
+  const [grantA, grantB] = grants;
+  assert(grantA && grantB);
+  await writeFile(
+    grantsFile,
+    JSON.stringify([grantA, { ...grantB, tenantId: demoTenants.a }]),
+  );
+  await get(id, tokens.b).expect(404);
+  const other = await post(assessment, key, tokens.b).expect(202);
+  expect(other.body.assessmentId).not.toBe(id);
+  await writeFile(
+    grantsFile,
+    JSON.stringify([
+      {
+        ...grantB,
+        tenantId: demoTenants.a,
+        integrationId: scopeA.integrationId,
+      },
+    ]),
+  );
+  await get(id, tokens.b).expect(200);
+  await get(id, tokens.a).expect(403);
+  await writeFile(grantsFile, JSON.stringify(grants));
+  await post(assessment, key, tokens.b)
+    .expect(202)
+    .expect(({ body }) => {
+      expect(body.assessmentId).not.toBe(id);
+      expect(body.tenantId).toBe(demoTenants.b);
+    });
+  const found = await api
+    .get(base)
+    .auth(tokens.a, { type: "bearer" })
+    .query({ externalOrderId: assessment.externalOrderId, orderVersion: 1 })
+    .expect(200);
+  expect(found.body.assessmentId).toBe(id);
+  expect(
+    await admin("idempotency_record").where("assessment_id", id),
+  ).toHaveLength(3);
+  expect(
+    await admin("velocity_occurrence").where("assessment_id", id),
+  ).toHaveLength(1);
+  expect(await admin("outbox").where("assessment_id", id)).toHaveLength(1);
+  expect(
+    await appDb("assessment_snapshot").where("assessment_id", id),
+  ).toHaveLength(0);
+  await processPending();
+  await processPending(scopeB);
+});
+
+test("five accepted occurrences apply the pinned velocity rule, with distinct decline and technical error", async () => {
+  const customer = "synthetic-" + randomUUID();
+  const items = Array.from({ length: 5 }, () => payload(customer));
+  const receipts = await Promise.all(
+    items.map((item) => post(item).expect(202)),
+  );
+  await Promise.all(
+    receipts.map((receipt, index) =>
+      post(items[index]).expect(202, receipt.body),
+    ),
+  );
+  const acceptedIds = receipts.map(({ body }) => body.assessmentId as string);
+  const [first, , , , fifth] = await admin("assessment_snapshot")
+    .whereIn("assessment_id", acceptedIds)
+    .orderBy("orders_last_hour")
+    .pluck<string[]>("assessment_id");
+  assert(first && fifth);
+  const blocked = await post({
+    ...payload(customer),
+    context: { deviceRef: "synthetic-device-blocked" },
+  }).expect(202);
+  const missing = await post({ ...payload(), context: {} }).expect(202);
+  await Promise.all([
+    runtime.assessments.runNext(scopeA),
+    runtime.assessments.runNext(scopeA),
+  ]);
+  await processPending();
+  await get(first)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({
+        status: "COMPLETED",
+        decision: "APPROVE",
+        decisionVersion: 1,
+        reasonCodes: ["RISK_APPROVED"],
+      }),
+    );
+  await get(fifth)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body).toMatchObject({
+        status: "AWAITING_REVIEW",
+        decision: "REVIEW",
+        decisionVersion: 1,
+        reasonCodes: ["MANUAL_REVIEW"],
+      });
+      expect(body.score).toBeUndefined();
+    });
+  await get(blocked.body.assessmentId)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body.decision).toBe("DECLINE");
+    });
+  await get(missing.body.assessmentId)
+    .expect(200)
+    .expect(({ body }) => {
+      expect(body).toMatchObject({
+        status: "ERROR",
+        decision: null,
+        decisionVersion: 1,
+        reasonCodes: ["ASSESSMENT_ERROR"],
+      });
+    });
+  expect(
+    await admin("assessment_snapshot")
+      .whereIn("assessment_id", acceptedIds)
+      .orderBy("orders_last_hour")
+      .pluck("orders_last_hour"),
+  ).toEqual(["1", "2", "3", "4", "5"]);
+  const review = await admin("assessment_result")
+    .where("assessment_id", fifth)
+    .first();
+  expect(review).toMatchObject({
+    score: 30,
+    explanation: {
+      reasons: [{ id: "velocity-review", reason: "HIGH_VELOCITY" }],
+    },
+  });
+  expect(
+    await admin("outbox").where({
+      assessment_id: fifth,
+      type: "risk.decision.v1",
+    }),
+  ).toMatchObject([
+    {
+      payload: {
+        ...(await get(fifth)).body,
+        type: "risk.decision.v1",
+        schemaVersion: 1,
+      },
+    },
+  ]);
+  expect(
+    await admin("assessment_result").where("assessment_id", first),
+  ).toHaveLength(1);
+}, 15_000);
+
+test("velocity excludes the lower bound and orders equal timestamps by the persisted sequence", async () => {
+  const customer = "synthetic-" + randomUUID();
+  const before = await post(payload(customer)).expect(202);
+  const at = await post(payload(customer)).expect(202);
+  const timestamp = "2090-01-01T12:00:00Z";
+  await admin("velocity_occurrence")
+    .where("assessment_id", before.body.assessmentId)
+    .update({
+      accepted_at: admin.raw("?::timestamptz - interval '1 hour'", [timestamp]),
+      observed_at: admin.raw("?::timestamptz - interval '1 hour'", [timestamp]),
+    });
+  await admin("velocity_occurrence")
+    .where("assessment_id", at.body.assessmentId)
+    .update({ accepted_at: timestamp });
+  const tied = await post(payload(customer)).expect(202);
+  const later = await post(payload(customer)).expect(202);
+  await processPending();
+  expect(
+    await admin("velocity_occurrence")
+      .where("assessment_id", tied.body.assessmentId)
+      .first(),
+  ).toMatchObject({ accepted_seq: "3", accepted_at: new Date(timestamp) });
+  expect(
+    await admin("assessment_snapshot")
+      .where("assessment_id", tied.body.assessmentId)
+      .first(),
+  ).toMatchObject({ orders_last_hour: "2" });
+  expect(
+    await admin("assessment_snapshot")
+      .where("assessment_id", later.body.assessmentId)
+      .first(),
+  ).toMatchObject({ orders_last_hour: "3" });
+});
+
+test("accepted work keeps its original policy revision and an expired assessment publishes an error", async () => {
+  const accepted = await post(payload()).expect(202);
+  const expired = await post(payload()).expect(202);
+  await admin("assessment_snapshot")
+    .where("assessment_id", expired.body.assessmentId)
+    .update({ deadline_at: admin.fn.now() });
+  const version = "reject-" + randomUUID();
+  const definition = {
+    ...initialPolicy.definition,
+    rules: [
+      {
+        id: "deny",
+        when: { op: "gte", field: "features.deviceScore", value: 0 },
+        score: 80,
+        action: "DECLINE",
+        reason: "NEW_POLICY",
+      },
+    ],
+  };
+  await admin("assessment_policy_revision").insert({
+    tenant_id: demoTenants.a,
+    version,
+    definition,
+  });
+  try {
+    await admin("assessment_policy_active")
+      .where("tenant_id", demoTenants.a)
+      .update({ version });
+    await admin("assessment_policy_revision")
+      .where({ tenant_id: demoTenants.a, version: initialPolicy.version })
+      .update({ definition });
+    await processPending();
+    await get(accepted.body.assessmentId)
+      .expect(200)
+      .expect(({ body }) => expect(body.decision).toBe("APPROVE"));
+    await get(expired.body.assessmentId)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: "ERROR", decision: null }),
+      );
+    const persisted = await admin("assessment_result")
+      .where("assessment_id", expired.body.assessmentId)
+      .first();
+    expect(persisted.explanation).toMatchObject({
+      error: "DEADLINE_EXCEEDED",
+      policyVersion: initialPolicy.version,
+    });
+  } finally {
+    await admin("assessment_policy_revision")
+      .where({ tenant_id: demoTenants.a, version: initialPolicy.version })
+      .update({ definition: initialPolicy.definition });
+    await admin("assessment_policy_active")
+      .where("tenant_id", demoTenants.a)
+      .update({ version: initialPolicy.version });
+    await admin("assessment_policy_revision")
+      .where({ tenant_id: demoTenants.a, version })
+      .delete();
+  }
+});
+
+test("a legacy acceptance keeps its identity and reports missing evidence without inventing velocity", async () => {
+  const assessment = payload();
+  const key = randomUUID();
+  const { assessmentId } = await acceptAssessment(
+    appDb,
+    {
+      ...scopeA,
+      payload: assessment,
+      idempotencyKey: key,
+      expiresAt: new Date(Date.now() + 100_000),
+    },
+    async () => {},
+  );
+  await post(assessment, key)
+    .expect(202)
+    .expect(({ body }) => expect(body.assessmentId).toBe(assessmentId));
+  await post(assessment).expect(202);
+  await get(assessmentId)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({ status: "ERROR", decision: null }),
+    );
+  expect(
+    await admin("velocity_occurrence").where("assessment_id", assessmentId),
+  ).toHaveLength(0);
+  expect(
+    await admin("assessment_result").where("assessment_id", assessmentId),
+  ).toHaveLength(1);
+});
+
+test("the runtime sweep processes persisted work through registry scopes without HTTP retries", async () => {
+  const item = await post(payload()).expect(202);
+  runtime.startAssessments();
+  await vi.waitFor(
+    async () => {
+      const response = await get(item.body.assessmentId).expect(200);
+      expect(response.body).toMatchObject({
+        status: "COMPLETED",
+        decision: "APPROVE",
+      });
+    },
+    { timeout: 4000, interval: 300 },
+  );
+});

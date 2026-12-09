@@ -9,6 +9,7 @@ async function main() {
     const app = await createApp(runtime);
     await app.listen(config.port, config.host);
     logger.info({ port: config.port }, "API listening");
+    runtime.startAssessments();
 
     const shutdown = async () => {
       try {

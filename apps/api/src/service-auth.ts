@@ -54,6 +54,7 @@ async function readGrants(file: string): Promise<Grant[]> {
 export function createServiceAuthorizer(
   env: NodeJS.ProcessEnv,
   audience: string,
+  requiredScope = scope,
 ): AuthorizeService | undefined {
   const issuer = env.SERVICE_AUTH_ISSUER;
   const grantsFile = env.SERVICE_AUTH_GRANTS_FILE;
@@ -123,7 +124,7 @@ export function createServiceAuthorizer(
 
       if (
         typeof claims.scope !== "string" ||
-        !claims.scope.split(" ").includes(scope)
+        !claims.scope.split(" ").includes(requiredScope)
       ) {
         return forbidden;
       }
@@ -140,6 +141,13 @@ export function createServiceAuthorizer(
       return unavailable;
     }
   };
+}
+
+export async function listRegisteredIntegrations(file: string) {
+  return (await readGrants(file)).map(({ tenantId, integrationId }) => ({
+    tenantId,
+    integrationId,
+  }));
 }
 
 export async function serviceContext(

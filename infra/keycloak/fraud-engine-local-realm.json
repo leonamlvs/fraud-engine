@@ -59,6 +59,8 @@
       "optionalClientScopes": [
         "identity-audience",
         "service:context:read",
+        "assessments:read",
+        "assessments:write",
         "web-audience"
       ]
     },
@@ -78,6 +80,8 @@
       "optionalClientScopes": [
         "identity-audience",
         "service:context:read",
+        "assessments:read",
+        "assessments:write",
         "web-audience"
       ]
     }
@@ -130,6 +134,20 @@
     },
     {
       "name": "service:context:read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      }
+    },
+    {
+      "name": "assessments:read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      }
+    },
+    {
+      "name": "assessments:write",
       "protocol": "openid-connect",
       "attributes": {
         "include.in.token.scope": "true"

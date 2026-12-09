@@ -1,7 +1,13 @@
 import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
+import knex from "knex";
 import { Pool } from "pg";
 import pino from "pino";
-import { createServiceAuthorizer } from "./service-auth";
+import {
+  createServiceAuthorizer,
+  listRegisteredIntegrations,
+} from "./service-auth";
+import { createAssessmentStore } from "./assessments/store";
+import { uuid } from "./assessments/input";
 import { createTracing } from "./telemetry";
 
 export const serviceName = "fraud-engine-api";
@@ -37,6 +43,10 @@ export function createPool(databaseUrl: string) {
 export function createRuntime(env: NodeJS.ProcessEnv) {
   const config = loadConfig(env);
   const authorizeService = createServiceAuthorizer(env, serviceName);
+  const assessmentAccess = {
+    read: createServiceAuthorizer(env, serviceName, "assessments:read"),
+    write: createServiceAuthorizer(env, serviceName, "assessments:write"),
+  };
   const logger = pino({
     base: {
       service: serviceName,
@@ -51,6 +61,44 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
       : undefined;
   const tracing = createTracing(serviceName, exporter);
   const pool = createPool(config.databaseUrl);
+  const database = knex({
+    client: "pg",
+    connection: {
+      connectionString: config.databaseUrl,
+      statement_timeout: 2500,
+    },
+    pool: { min: 0, max: 8 },
+    acquireConnectionTimeout: 3000,
+  });
+  const assessments = createAssessmentStore(database);
+  const registry = env.SERVICE_AUTH_GRANTS_FILE;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> | undefined;
+  async function processAuthorizedIntegrations(file: string) {
+    const integrations = await listRegisteredIntegrations(file);
+    const seen = new Set<string>();
+    for (const integration of integrations) {
+      if (!uuid.test(integration.tenantId)) continue;
+      const scope = {
+        ...integration,
+        tenantId: integration.tenantId.toLowerCase(),
+        demo: null,
+      };
+      const key = JSON.stringify([scope.tenantId, scope.integrationId]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        for (let task = 0; task < 4; task++) {
+          if (!(await assessments.runNext(scope))) break;
+        }
+      } catch {
+        logger.warn(
+          { code: "ASSESSMENT_PROCESSING_RETRY" },
+          "Assessment processing will retry",
+        );
+      }
+    }
+  }
   pool.on("error", () => {
     logger.warn(
       { code: "POSTGRES_IDLE_CONNECTION_ERROR" },
@@ -63,9 +111,30 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     logger,
     tracer: tracing.tracer,
     authorizeService,
+    assessments,
+    assessmentAccess,
+    startAssessments() {
+      if (!registry || timer) return;
+      const tick = () => {
+        running ??= processAuthorizedIntegrations(registry)
+          .catch(() => {
+            logger.warn(
+              { code: "ASSESSMENT_SWEEP_UNAVAILABLE" },
+              "Assessment sweep failed",
+            );
+          })
+          .finally(() => {
+            running = undefined;
+          });
+      };
+      timer = setInterval(tick, 500).unref();
+      tick();
+    },
     checkReadiness: () => pool.query("SELECT 1"),
     async close() {
-      await pool.end();
+      clearInterval(timer);
+      await running;
+      await Promise.all([pool.end(), database.destroy()]);
       await tracing.provider.shutdown();
     },
   };
