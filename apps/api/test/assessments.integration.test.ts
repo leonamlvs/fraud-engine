@@ -132,6 +132,7 @@ beforeAll(async () => {
   runtime = createRuntime({
     ...process.env,
     DATABASE_URL: appUrl,
+    ASSESSMENT_TRANSPORT: "postgres",
     SERVICE_AUTH_ISSUER: issuer,
     SERVICE_AUTH_GRANTS_FILE: grantsFile,
   });
@@ -149,6 +150,23 @@ afterAll(async () => {
     await runtime?.close();
     if (admin) {
       await admin.transaction(async (trx) => {
+        const integrations = [scopeA.integrationId, scopeB.integrationId];
+        const executions = await trx("assessment_execution")
+          .whereIn("integration_id", integrations)
+          .delete()
+          .returning<{ tenant_id: string; state: string }[]>([
+            "tenant_id",
+            "state",
+          ]);
+        for (const tenantId of [scopeA.tenantId, scopeB.tenantId]) {
+          const pending = executions.filter(
+            (row) => row.tenant_id === tenantId && row.state !== "FINISHED",
+          ).length;
+          if (pending)
+            await trx("assessment_tenant_load")
+              .where("tenant_id", tenantId)
+              .decrement("pending", pending);
+        }
         for (const table of [
           "outbox_delivery",
           "outbox",
@@ -158,12 +176,7 @@ afterAll(async () => {
           "idempotency_record",
           "assessment_acceptance",
         ]) {
-          await trx(table)
-            .whereIn("integration_id", [
-              scopeA.integrationId,
-              scopeB.integrationId,
-            ])
-            .delete();
+          await trx(table).whereIn("integration_id", integrations).delete();
         }
       });
     }

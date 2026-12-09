@@ -2,12 +2,21 @@ import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import knex from "knex";
 import { Pool } from "pg";
 import pino from "pino";
-import {
-  createServiceAuthorizer,
-  listRegisteredIntegrations,
-} from "./service-auth";
+import { createServiceAuthorizer } from "./service-auth";
 import { createAssessmentStore } from "./assessments/store";
-import { uuid } from "./assessments/input";
+import {
+  createAssessmentHandler,
+  createDispatch,
+  pendingScopes,
+} from "./assessments/dispatch";
+import { createAssessmentOutbox } from "./messaging/assessment-outbox";
+import {
+  consumeAssessments,
+  createConfirmedPublisher,
+  createRabbitSession,
+  declareAssessmentQueues,
+  rabbitEndpoint,
+} from "./messaging/rabbitmq";
 import { createTracing } from "./telemetry";
 
 export const serviceName = "fraud-engine-api";
@@ -40,8 +49,48 @@ export function createPool(databaseUrl: string) {
   });
 }
 
+function background(
+  interval: number,
+  work: () => Promise<void>,
+  onError: () => void,
+) {
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> | undefined;
+  let failed = false;
+  function tick() {
+    running ??= work()
+      .then(() => {
+        failed = false;
+      })
+      .catch(() => {
+        if (!failed) onError();
+        failed = true;
+      })
+      .finally(() => {
+        running = undefined;
+      });
+  }
+
+  return {
+    start() {
+      if (timer) return;
+      timer = setInterval(tick, interval);
+      tick();
+    },
+    async close() {
+      clearInterval(timer);
+      await running;
+    },
+  };
+}
+
 export function createRuntime(env: NodeJS.ProcessEnv) {
   const config = loadConfig(env);
+  const transport = env.ASSESSMENT_TRANSPORT ?? "postgres";
+  if (transport !== "postgres" && transport !== "rabbitmq")
+    throw new Error("ASSESSMENT_TRANSPORT must be postgres or rabbitmq");
+  const endpoint =
+    transport === "rabbitmq" ? rabbitEndpoint(env.RABBITMQ_URL) : undefined;
   const authorizeService = createServiceAuthorizer(env, serviceName);
   const assessmentAccess = {
     read: createServiceAuthorizer(env, serviceName, "assessments:read"),
@@ -71,34 +120,99 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     acquireConnectionTimeout: 3000,
   });
   const assessments = createAssessmentStore(database);
-  const registry = env.SERVICE_AUTH_GRANTS_FILE;
-  let timer: NodeJS.Timeout | undefined;
-  let running: Promise<void> | undefined;
-  async function processAuthorizedIntegrations(file: string) {
-    const integrations = await listRegisteredIntegrations(file);
-    const seen = new Set<string>();
-    for (const integration of integrations) {
-      if (!uuid.test(integration.tenantId)) continue;
-      const scope = {
-        ...integration,
-        tenantId: integration.tenantId.toLowerCase(),
-        demo: null,
-      };
-      const key = JSON.stringify([scope.tenantId, scope.integrationId]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      try {
-        for (let task = 0; task < 4; task++) {
-          if (!(await assessments.runNext(scope))) break;
+  const dispatch = createDispatch(database);
+  const outbox = createAssessmentOutbox(database);
+  const scheduler = background(
+    200,
+    async () => {
+      await dispatch.tick(transport === "rabbitmq");
+      if (transport === "postgres") {
+        for (const scope of await pendingScopes(database)) {
+          for (let count = 0; count < 4; count++) {
+            if (!(await assessments.runNext(scope))) break;
+          }
         }
-      } catch {
-        logger.warn(
-          { code: "ASSESSMENT_PROCESSING_RETRY" },
-          "Assessment processing will retry",
-        );
       }
-    }
-  }
+    },
+    () =>
+      logger.warn(
+        { code: "ASSESSMENT_SCHEDULER_UNAVAILABLE" },
+        "Assessment scheduler will retry",
+      ),
+  );
+
+  const publisher =
+    endpoint &&
+    createRabbitSession(
+      endpoint,
+      (connection) => connection.createConfirmChannel(),
+      async (channel) => {
+        await declareAssessmentQueues(channel);
+        return createConfirmedPublisher(channel);
+      },
+    );
+  const relay =
+    publisher &&
+    background(
+      200,
+      async () => {
+        const publish = await publisher.get();
+        for (const scope of await pendingScopes(database)) {
+          await Promise.all(
+            (await outbox.claim(scope)).map(async (delivery) => {
+              try {
+                await publish(delivery);
+              } catch {
+                await outbox.defer(delivery);
+                return;
+              }
+              await outbox.confirm(delivery);
+            }),
+          );
+        }
+      },
+      () =>
+        logger.warn(
+          { code: "ASSESSMENT_RELAY_UNAVAILABLE" },
+          "Assessment relay will retry",
+        ),
+    );
+
+  const worker =
+    endpoint &&
+    createRabbitSession(
+      endpoint,
+      (connection) => connection.createChannel(),
+      async (channel) => {
+        await declareAssessmentQueues(channel);
+        return consumeAssessments(
+          channel,
+          createAssessmentHandler(database),
+          (reason) => {
+            logger.warn(
+              { code: "ASSESSMENT_DELIVERY_FAILED", reason },
+              "Assessment delivery failed",
+            );
+            if (reason === "channel")
+              void channel.close().catch(() => undefined);
+          },
+        );
+      },
+    );
+  let stopConsumer: (() => Promise<void>) | undefined;
+  const consumer =
+    worker &&
+    background(
+      1000,
+      async () => {
+        stopConsumer = await worker.get();
+      },
+      () =>
+        logger.warn(
+          { code: "ASSESSMENT_WORKER_UNAVAILABLE" },
+          "Assessment worker will retry",
+        ),
+    );
   pool.on("error", () => {
     logger.warn(
       { code: "POSTGRES_IDLE_CONNECTION_ERROR" },
@@ -114,26 +228,26 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     assessments,
     assessmentAccess,
     startAssessments() {
-      if (!registry || timer) return;
-      const tick = () => {
-        running ??= processAuthorizedIntegrations(registry)
-          .catch(() => {
-            logger.warn(
-              { code: "ASSESSMENT_SWEEP_UNAVAILABLE" },
-              "Assessment sweep failed",
-            );
-          })
-          .finally(() => {
-            running = undefined;
-          });
-      };
-      timer = setInterval(tick, 500).unref();
-      tick();
+      scheduler.start();
+      if (relay) relay.start();
+    },
+    startAssessmentWorker() {
+      if (!consumer)
+        throw new Error("The worker requires ASSESSMENT_TRANSPORT=rabbitmq");
+      consumer.start();
     },
     checkReadiness: () => pool.query("SELECT 1"),
     async close() {
-      clearInterval(timer);
-      await running;
+      await Promise.all([
+        scheduler.close(),
+        relay && relay.close(),
+        consumer && consumer.close(),
+      ]);
+      await stopConsumer?.().catch(() => undefined);
+      await Promise.all([
+        publisher && publisher.close(),
+        worker && worker.close(),
+      ]);
       await Promise.all([pool.end(), database.destroy()]);
       await tracing.provider.shutdown();
     },

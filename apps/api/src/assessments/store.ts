@@ -10,6 +10,12 @@ import {
   type IntegrationScopeColumns,
   withIntegrationTransaction,
 } from "../persistence/integration-scope";
+import {
+  admitAssessment,
+  auditDestination,
+  settleExecution,
+  type Execution,
+} from "../persistence/assessment-work";
 import { enqueueAssessmentMessage } from "../persistence/transactional-messaging";
 import { AssessmentProblem } from "./input";
 import { evaluate, parsePolicy } from "./policy";
@@ -34,7 +40,7 @@ type Acceptance = {
   session_id: string;
   generation: string;
 };
-type Outcome = {
+export type Outcome = {
   status: "AWAITING_REVIEW" | "COMPLETED" | "ERROR";
   decision: "APPROVE" | "REVIEW" | "DECLINE" | null;
   score: number | null;
@@ -66,12 +72,15 @@ async function publishResult(
   scope: IntegrationScopeColumns,
   details: Correlation,
   outcome: Outcome,
+  traceparent = traceHeader(),
+  decidedAt?: string,
 ) {
   const [saved] = await trx("public.assessment_result")
     .insert({
       ...scope,
       assessment_id: details.assessmentId,
       decision_version: 1,
+      ...(decidedAt ? { decided_at: decidedAt } : {}),
       ...outcome,
     })
     .returning<{ decided_at: Date }[]>("decided_at");
@@ -84,7 +93,7 @@ async function publishResult(
     schemaVersion: 1,
     aggregateVersion: 2,
     correlationId: details.requestId,
-    traceparent: traceHeader(),
+    traceparent,
     destinations: ["fe.callback.deliver.v1"],
     payload: {
       schemaVersion: 1,
@@ -100,23 +109,7 @@ async function publishResult(
   });
 }
 
-async function lockAssessment(
-  trx: Knex.Transaction,
-  assessmentId: string,
-  wait: boolean,
-) {
-  const sql = wait
-    ? "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked"
-    : "SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0)) AS locked";
-  const {
-    rows: [row],
-  } = await trx.raw<{ rows: [{ locked: boolean }] }>(sql, [
-    JSON.stringify(["assessment-processing", assessmentId]),
-  ]);
-  return row.locked;
-}
-
-function technicalError(
+export function technicalError(
   reason: string,
   details: Record<string, unknown> = {},
 ): Outcome {
@@ -130,7 +123,6 @@ function technicalError(
 }
 
 export function createAssessmentStore(db: Knex) {
-  const tracer = trace.getTracer("fraud-engine.assessments");
   return {
     async create(
       scope: IntegrationScope,
@@ -173,6 +165,8 @@ export function createAssessmentStore(db: Knex) {
           if (!policy)
             throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
           const definition = parsePolicy(policy.definition);
+          if (!(await admitAssessment(trx, identity.tenant_id)))
+            throw new AssessmentProblem(429, "ASSESSMENT_CAPACITY_EXCEEDED");
           const assessment_id = acceptance.assessmentId;
           const ordersLastHour = await recordVelocity(
             trx,
@@ -194,6 +188,10 @@ export function createAssessmentStore(db: Knex) {
               .where({ ...identity, assessment_id })
               .select(trx.raw("accepted_at + interval '10 seconds'")),
           });
+          await trx("public.assessment_execution").insert({
+            ...identity,
+            assessment_id,
+          });
           await enqueueAssessmentMessage(trx, identity, {
             messageId: randomUUID(),
             assessmentId: assessment_id,
@@ -203,7 +201,7 @@ export function createAssessmentStore(db: Knex) {
             correlationId: payload.requestId,
             traceparent,
             payload: details(assessment_id),
-            destinations: ["fe.assessment.execute.v1"],
+            destinations: [auditDestination],
           });
         },
         async (trx, acceptance, identity) => {
@@ -214,7 +212,15 @@ export function createAssessmentStore(db: Knex) {
               .first("assessment_id")
           )
             return;
-          await lockAssessment(trx, acceptance.assessmentId, true);
+          await trx.raw(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+            [
+              JSON.stringify([
+                "assessment-processing",
+                acceptance.assessmentId,
+              ]),
+            ],
+          );
           if (
             await trx("public.assessment_result")
               .where(key)
@@ -251,10 +257,16 @@ export function createAssessmentStore(db: Knex) {
             "result.assessment_id",
             "accepted.assessment_id",
           )
+          .leftJoin(
+            "public.assessment_execution as execution",
+            "execution.assessment_id",
+            "accepted.assessment_id",
+          )
           .where(filter)
           .first<
             Acceptance & {
               status: Outcome["status"] | null;
+              execution_state: Exclude<Execution["state"], "FINISHED"> | null;
               decision: Outcome["decision"];
               decision_version: number | null;
               reason_codes: string[] | null;
@@ -262,6 +274,7 @@ export function createAssessmentStore(db: Knex) {
           >(
             "accepted.*",
             "result.status",
+            "execution.state as execution_state",
             "result.decision",
             "result.decision_version",
             "result.reason_codes",
@@ -269,7 +282,7 @@ export function createAssessmentStore(db: Knex) {
         if (!row) return undefined;
         return {
           ...correlation(row),
-          status: row.status ?? "RECEIVED",
+          status: row.status ?? row.execution_state ?? "RECEIVED",
           decision: row.decision,
           decisionVersion: row.decision_version,
           reasonCodes: row.reason_codes ?? [],
@@ -278,118 +291,181 @@ export function createAssessmentStore(db: Knex) {
     },
     runNext(scope: IntegrationScope) {
       return withIntegrationTransaction(db, scope, async (trx, identity) => {
-        const row = await trx("public.assessment_snapshot as snapshot")
-          .join(
-            "public.assessment_acceptance as accepted",
-            "accepted.assessment_id",
-            "snapshot.assessment_id",
-          )
-          .leftJoin(
-            "public.assessment_result as result",
-            "result.assessment_id",
-            "snapshot.assessment_id",
-          )
-          .whereNull("result.assessment_id")
-          .orderBy(["snapshot.deadline_at", "snapshot.assessment_id"])
-          .first<
-            Acceptance & {
-              orders_last_hour: string;
-              pipeline_version: string;
-              policy_version: string;
-              payload: ValidatedAssessment;
-              policy_definition: unknown;
-              traceparent: string | null;
-            }
-          >(
-            "accepted.*",
-            "snapshot.orders_last_hour",
-            "snapshot.pipeline_version",
-            "snapshot.policy_version",
-            "snapshot.payload",
-            "snapshot.traceparent",
-            "snapshot.policy_definition",
-          );
-        if (!row || !(await lockAssessment(trx, row.assessment_id, false)))
-          return false;
-        const key = { ...identity, assessment_id: row.assessment_id };
-        if (
-          await trx("public.assessment_result")
-            .where(key)
-            .first("assessment_id")
+        const next = await trx<Execution>(
+          "public.assessment_execution as execution",
         )
-          return false;
-        const parent = row.traceparent
-          ? propagation.extract(ROOT_CONTEXT, { traceparent: row.traceparent })
-          : ROOT_CONTEXT;
-        return tracer.startActiveSpan(
-          "assessment.evaluate",
-          {
-            attributes: {
-              "assessment.id": row.assessment_id,
-              "assessment.policy_version": row.policy_version,
-            },
-          },
-          parent,
-          async (span) => {
-            try {
-              const pinned = {
-                policyVersion: row.policy_version,
-                pipelineVersion: row.pipeline_version,
-              };
-              let outcome: Outcome;
-              const withinDeadline = () =>
-                trx("public.assessment_snapshot")
-                  .where(key)
-                  .whereRaw("deadline_at > clock_timestamp()")
-                  .first("assessment_id");
-              if (!(await withinDeadline())) {
-                outcome = technicalError("DEADLINE_EXCEEDED", pinned);
-              } else if (row.pipeline_version !== pipelineVersion) {
-                outcome = technicalError("PIPELINE_UNAVAILABLE", pinned);
-              } else {
-                const signals = {
-                  "features.ordersLastHour": Number(row.orders_last_hour),
-                  "features.deviceScore": syntheticDeviceScore(
-                    row.payload.context?.deviceRef,
-                  ),
-                };
-                const evaluation = evaluate(
-                  parsePolicy(row.policy_definition),
-                  signals,
-                );
-                const evidence = { ...pinned, signals, ...evaluation };
-                const { decision } = evaluation;
-                outcome = decision
-                  ? {
-                      status:
-                        decision === "REVIEW" ? "AWAITING_REVIEW" : "COMPLETED",
-                      decision,
-                      score: evaluation.score,
-                      explanation: evidence,
-                      reason_codes: [
-                        decision === "REVIEW"
-                          ? "MANUAL_REVIEW"
-                          : decision === "DECLINE"
-                            ? "RISK_DECLINED"
-                            : "RISK_APPROVED",
-                      ],
-                    }
-                  : technicalError("REQUIRED_SIGNAL_MISSING", evidence);
-              }
-              if (outcome.decision !== null && !(await withinDeadline())) {
-                outcome = technicalError("DEADLINE_EXCEEDED", pinned);
-              }
-              await publishResult(trx, identity, correlation(row), outcome);
-              span.setAttribute("assessment.status", outcome.status);
-              return true;
-            } finally {
-              span.end();
-            }
-          },
-        );
+          .join(
+            "public.assessment_snapshot as snapshot",
+            "snapshot.assessment_id",
+            "execution.assessment_id",
+          )
+          .where("execution.state", "RECEIVED")
+          .whereRaw("execution.available_at <= clock_timestamp()")
+          .orderBy(["snapshot.deadline_at", "execution.assessment_id"])
+          .forUpdate("execution")
+          .skipLocked()
+          .first<Execution>("execution.*");
+        if (!next) return false;
+        const snapshot = await loadSnapshot(trx, next.assessment_id);
+        const outcome =
+          (await remainingBudget(trx, next.assessment_id)) > 0
+            ? evaluateSnapshot(snapshot)
+            : technicalError("DEADLINE_EXCEEDED", policyEvidence(snapshot));
+        await persistExecution(trx, identity, next, snapshot, outcome);
+        return true;
       });
     },
   };
 }
 
 export type AssessmentStore = ReturnType<typeof createAssessmentStore>;
+
+export type Snapshot = Acceptance & {
+  orders_last_hour: string;
+  pipeline_version: string;
+  policy_version: string;
+  payload: ValidatedAssessment;
+  policy_definition: unknown;
+  traceparent: string | null;
+};
+
+export async function loadSnapshot(
+  trx: Knex.Transaction,
+  assessmentId: string,
+) {
+  const snapshot = await trx("public.assessment_snapshot as snapshot")
+    .join(
+      "public.assessment_acceptance as accepted",
+      "accepted.assessment_id",
+      "snapshot.assessment_id",
+    )
+    .where("snapshot.assessment_id", assessmentId)
+    .first<Snapshot>(
+      "accepted.*",
+      "snapshot.orders_last_hour",
+      "snapshot.pipeline_version",
+      "snapshot.policy_version",
+      "snapshot.payload",
+      "snapshot.traceparent",
+      "snapshot.policy_definition",
+    );
+  if (!snapshot) throw new Error("Assessment snapshot disappeared");
+  return snapshot;
+}
+
+function policyEvidence(snapshot: Snapshot) {
+  return {
+    policyVersion: snapshot.policy_version,
+    pipelineVersion: snapshot.pipeline_version,
+  };
+}
+
+export function evaluateSnapshot(snapshot: Snapshot): Outcome {
+  const tracer = trace.getTracer("fraud-engine.assessments");
+  const parent = snapshot.traceparent
+    ? propagation.extract(ROOT_CONTEXT, { traceparent: snapshot.traceparent })
+    : ROOT_CONTEXT;
+  return tracer.startActiveSpan(
+    "assessment.evaluate",
+    {
+      attributes: {
+        "assessment.id": snapshot.assessment_id,
+        "assessment.policy_version": snapshot.policy_version,
+      },
+    },
+    parent,
+    (span) => {
+      try {
+        const policy = policyEvidence(snapshot);
+        if (snapshot.pipeline_version !== pipelineVersion)
+          return technicalError("PIPELINE_UNAVAILABLE", policy);
+        const signals = {
+          "features.ordersLastHour": Number(snapshot.orders_last_hour),
+          "features.deviceScore": syntheticDeviceScore(
+            snapshot.payload.context?.deviceRef,
+          ),
+        };
+        const evaluation = evaluate(
+          parsePolicy(snapshot.policy_definition),
+          signals,
+        );
+        const evidence = { ...policy, signals, ...evaluation };
+        const { decision } = evaluation;
+        const outcome: Outcome = decision
+          ? {
+              status: decision === "REVIEW" ? "AWAITING_REVIEW" : "COMPLETED",
+              decision,
+              score: evaluation.score,
+              explanation: evidence,
+              reason_codes: [
+                decision === "REVIEW"
+                  ? "MANUAL_REVIEW"
+                  : decision === "DECLINE"
+                    ? "RISK_DECLINED"
+                    : "RISK_APPROVED",
+              ],
+            }
+          : technicalError("REQUIRED_SIGNAL_MISSING", evidence);
+        span.setAttribute("assessment.status", outcome.status);
+        return outcome;
+      } finally {
+        span.end();
+      }
+    },
+  );
+}
+
+export async function remainingBudget(
+  trx: Knex.Transaction,
+  assessmentId: string,
+) {
+  const row = await trx("public.assessment_snapshot")
+    .where("assessment_id", assessmentId)
+    .first<{ remaining: number }>(
+      trx.raw(
+        "extract(epoch FROM (deadline_at - clock_timestamp()))::float8 * 1000 AS remaining",
+      ),
+    );
+  if (!row) throw new Error("Assessment deadline disappeared");
+  return row.remaining;
+}
+
+export async function persistExecution(
+  trx: Knex.Transaction,
+  identity: IntegrationScopeColumns,
+  execution: Execution,
+  snapshot: Snapshot,
+  outcome: Outcome,
+  recoverExpiredLease = false,
+) {
+  // Use the same PostgreSQL timestamp for the deadline check and the persisted result.
+  const {
+    rows: [cutoff],
+  } = await trx.raw<{
+    rows: [{ at: string; expired: boolean; lease_valid: boolean }];
+  }>(
+    `
+    WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS at)
+    SELECT moment.at::text, s.deadline_at <= moment.at AS expired,
+      e.lease_until IS NULL OR e.lease_until > moment.at AS lease_valid
+    FROM moment, public.assessment_snapshot s
+    JOIN public.assessment_execution e USING (tenant_id, session_id, generation, integration_id, assessment_id)
+    WHERE s.assessment_id = ?
+  `,
+    [execution.assessment_id],
+  );
+  if (!cutoff.expired && !cutoff.lease_valid && !recoverExpiredLease)
+    return false;
+  if (cutoff.expired)
+    outcome = technicalError("DEADLINE_EXCEEDED", policyEvidence(snapshot));
+  await publishResult(
+    trx,
+    identity,
+    correlation(snapshot),
+    outcome,
+    snapshot.traceparent ?? undefined,
+    cutoff.at,
+  );
+  await settleExecution(trx, identity.tenant_id, execution);
+  return true;
+}

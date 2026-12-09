@@ -143,13 +143,6 @@ export function createServiceAuthorizer(
   };
 }
 
-export async function listRegisteredIntegrations(file: string) {
-  return (await readGrants(file)).map(({ tenantId, integrationId }) => ({
-    tenantId,
-    integrationId,
-  }));
-}
-
 export async function serviceContext(
   authorize: AuthorizeService | undefined,
   headers: IncomingHttpHeaders,

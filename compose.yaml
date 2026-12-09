@@ -20,6 +20,23 @@ services:
       interval: 2s
       timeout: 2s
       retries: 20
+  rabbitmq:
+    image: rabbitmq:4.3.8@sha256:1f008044547e94d8dc6003d977d83c91ce4adcedb3d211cdf1f79ba8cd95e8de
+    profiles: ["messaging"]
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: fraud_engine_worker
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-}
+      RABBITMQ_DEFAULT_VHOST: fraud_engine
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5674}:5672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
   keycloak-db:
     image: postgres:17.12-bookworm
     profiles: ["identity"]
@@ -79,3 +96,4 @@ services:
 volumes:
   postgres-data:
   keycloak-data:
+  rabbitmq-data:
