@@ -19,6 +19,7 @@
     "test": "vitest run --exclude '**/*.integration.test.ts'",
     "test:integration": "vitest run apps/api/test/readiness.integration.test.ts",
     "test:tenant": "vitest run apps/api/test/tenant-context.integration.test.ts",
+    "test:session": "vitest run apps/api/test/demo-session.integration.test.ts",
     "test:identity": "node --test scripts/identity-smoke.mjs",
     "test:service-auth": "vitest run apps/api/test/service-auth.integration.test.ts",
     "start": "node --env-file-if-exists=.env apps/api/dist/main.js"

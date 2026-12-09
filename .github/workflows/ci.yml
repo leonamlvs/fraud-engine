@@ -23,7 +23,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - name: Test migrations, tenant isolation and readiness with PostgreSQL
+      - name: Test migrations, tenant isolation, session fencing and readiness with PostgreSQL
         run: |
           set -euo pipefail
           export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
@@ -42,6 +42,7 @@ jobs:
           npm run db:migrate
           npm run db:migrate
           TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:tenant
+          TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:session
           npm run test:integration
           node apps/api/dist/main.js &
           api_pid=$!
