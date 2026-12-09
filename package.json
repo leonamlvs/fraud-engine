@@ -25,6 +25,8 @@
     "test:messaging": "vitest run apps/api/test/transactional-messaging.integration.test.ts",
     "test:identity": "node --test scripts/identity-smoke.mjs",
     "test:service-auth": "vitest run apps/api/test/service-auth.integration.test.ts",
+    "test:worker": "vitest run apps/api/test/assessment-worker.integration.test.ts",
+    "start:worker": "node --env-file-if-exists=.env apps/api/dist/worker.js",
     "start": "node --env-file-if-exists=.env apps/api/dist/main.js"
   },
   "devDependencies": {
