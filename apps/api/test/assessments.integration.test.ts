@@ -1,5 +1,9 @@
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import type { AddressInfo } from "node:net";
+import { createCallbackRelay } from "../src/messaging/callback";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +47,7 @@ let tokens: {
   read: string;
   write: string;
   wrongAudience: string;
+  cancel: string;
 };
 let grants: {
   clientId: string;
@@ -99,7 +104,7 @@ beforeAll(async () => {
   grantsFile = join(directory, "grants.json");
   const secretA = process.env.KEYCLOAK_SERVICE_A_SECRET;
   const secretB = process.env.KEYCLOAK_SERVICE_B_SECRET;
-  const [a, b, read, write, wrongAudience] = await Promise.all([
+  const [a, b, read, write, wrongAudience, cancel] = await Promise.all([
     token(
       clientA,
       secretA,
@@ -113,8 +118,9 @@ beforeAll(async () => {
     token(clientA, secretA, "identity-audience assessments:read"),
     token(clientA, secretA, "identity-audience assessments:write"),
     token(clientA, secretA, "web-audience assessments:read"),
+    token(clientB, secretB, "identity-audience assessments:cancel"),
   ]);
-  tokens = { a, b, read, write, wrongAudience };
+  tokens = { a, b, read, write, wrongAudience, cancel };
   grants = [
     {
       clientId: clientA,
@@ -591,6 +597,127 @@ test("a legacy acceptance keeps its identity and reports missing evidence withou
   expect(
     await admin("assessment_result").where("assessment_id", assessmentId),
   ).toHaveLength(1);
+});
+
+test("authorized cancellation before and after review publishes a monotonic technical outcome", async () => {
+  const initial = await post(payload(), randomUUID(), tokens.b).expect(202);
+  const id = initial.body.assessmentId as string;
+  const cancel = (target: string, auth = tokens.cancel) =>
+    api
+      .post(`/internal/assessments/${target}/cancel`)
+      .auth(auth, { type: "bearer" });
+  await cancel(id, tokens.b).expect(403);
+  await cancel(id).expect(204);
+  await cancel(id).expect(204);
+  await get(id, tokens.b)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({
+        status: "CANCELLED",
+        decision: null,
+        decisionVersion: 1,
+      }),
+    );
+
+  const subject = "synthetic-" + randomUUID();
+  let reviewed = "";
+  for (let count = 0; count < 5; count++) {
+    const response = await post(
+      payload(subject),
+      randomUUID(),
+      tokens.b,
+    ).expect(202);
+    reviewed = response.body.assessmentId as string;
+  }
+  await processPending(scopeB);
+  await get(reviewed, tokens.b)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({
+        status: "AWAITING_REVIEW",
+        decisionVersion: 1,
+      }),
+    );
+  await cancel(reviewed).expect(204);
+  await get(reviewed, tokens.b)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({
+        status: "CANCELLED",
+        decision: null,
+        decisionVersion: 2,
+        reasonCodes: ["ASSESSMENT_CANCELLED"],
+      }),
+    );
+  const outbox = await admin("outbox")
+    .where({ assessment_id: reviewed, type: "risk.decision.v1" })
+    .orderBy("aggregate_version");
+  expect(
+    outbox.map((row) => [row.payload.status, row.payload.decisionVersion]),
+  ).toEqual([
+    ["AWAITING_REVIEW", 1],
+    ["CANCELLED", 2],
+  ]);
+});
+
+test("callback relay signs raw bytes and retries the same event after an unsuccessful receipt", async () => {
+  const row = await admin("outbox")
+    .where({ integration_id: scopeB.integrationId, type: "risk.decision.v1" })
+    .first();
+  assert(row);
+  const secret = randomBytes(32);
+  const delivered: { raw: string; verified: boolean }[] = [];
+  const receiver = createServer((req, res) => {
+    void (async () => {
+      const raw = await text(req);
+      const timestamp = String(req.headers["x-webhook-timestamp"]);
+      const expected = createHmac("sha256", secret)
+        .update(timestamp + ".")
+        .update(raw)
+        .digest("hex");
+      const verified =
+        req.headers["x-webhook-signature"] === expected &&
+        req.headers["x-webhook-key-id"] === "test-rotation-key";
+      const event = JSON.parse(raw) as { eventId: string };
+      if (event.eventId === row.message_id) {
+        delivered.push({ raw, verified });
+        if (delivered.length === 1) {
+          res.writeHead(503).end();
+          return;
+        }
+      }
+      res.writeHead(204).end();
+    })().catch(() => res.writeHead(500).end());
+  });
+  await new Promise<void>((resolve) =>
+    receiver.listen(0, "127.0.0.1", resolve),
+  );
+  const endpoint = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}/v1/webhooks/risk`;
+  const relay = createCallbackRelay(
+    appDb,
+    [{ scope: scopeB, endpoint, keyId: "test-rotation-key", secret }],
+    () => {},
+  );
+  try {
+    await vi.waitFor(
+      async () => {
+        await relay();
+        expect(delivered).toHaveLength(2);
+      },
+      { timeout: 4000, interval: 125 },
+    );
+    expect(delivered[0]).toEqual(delivered[1]);
+    expect(delivered[0]?.verified).toBe(true);
+    expect(
+      await admin("outbox_delivery")
+        .where("message_id", row.message_id)
+        .first(),
+    ).toMatchObject({ status: "CONFIRMED", attempts: 2 });
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      receiver.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
 });
 
 test("the runtime sweep processes persisted work through registry scopes without HTTP retries", async () => {

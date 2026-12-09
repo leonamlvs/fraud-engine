@@ -82,6 +82,7 @@
         "service:context:read",
         "assessments:read",
         "assessments:write",
+        "assessments:cancel",
         "web-audience"
       ]
     }
@@ -152,6 +153,11 @@
       "attributes": {
         "include.in.token.scope": "true"
       }
+    },
+    {
+      "name": "assessments:cancel",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true" }
     }
   ],
   "users": [

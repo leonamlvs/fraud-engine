@@ -17,6 +17,7 @@ import {
   declareAssessmentQueues,
   rabbitEndpoint,
 } from "./messaging/rabbitmq";
+import { createCallbackRelay, loadCallbackTargets } from "./messaging/callback";
 import { createTracing } from "./telemetry";
 
 export const serviceName = "fraud-engine-api";
@@ -91,10 +92,12 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     throw new Error("ASSESSMENT_TRANSPORT must be postgres or rabbitmq");
   const endpoint =
     transport === "rabbitmq" ? rabbitEndpoint(env.RABBITMQ_URL) : undefined;
+  const callbackTargets = loadCallbackTargets(env);
   const authorizeService = createServiceAuthorizer(env, serviceName);
   const assessmentAccess = {
     read: createServiceAuthorizer(env, serviceName, "assessments:read"),
     write: createServiceAuthorizer(env, serviceName, "assessments:write"),
+    cancel: createServiceAuthorizer(env, serviceName, "assessments:cancel"),
   };
   const logger = pino({
     base: {
@@ -178,6 +181,23 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
         ),
     );
 
+  const callback = callbackTargets.length
+    ? background(
+        250,
+        createCallbackRelay(database, callbackTargets, () =>
+          logger.warn(
+            { code: "RISK_CALLBACK_DELIVERY_FAILED" },
+            "Risk callback delivery failed",
+          ),
+        ),
+        () =>
+          logger.warn(
+            { code: "RISK_CALLBACK_RELAY_UNAVAILABLE" },
+            "Risk callback relay will retry",
+          ),
+      )
+    : undefined;
+
   const worker =
     endpoint &&
     createRabbitSession(
@@ -230,6 +250,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     startAssessments() {
       scheduler.start();
       if (relay) relay.start();
+      callback?.start();
     },
     startAssessmentWorker() {
       if (!consumer)
@@ -242,6 +263,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
         scheduler.close(),
         relay && relay.close(),
         consumer && consumer.close(),
+        callback?.close(),
       ]);
       await stopConsumer?.().catch(() => undefined);
       await Promise.all([
