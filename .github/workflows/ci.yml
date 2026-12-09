@@ -23,11 +23,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - name: Test readiness with PostgreSQL
+      - name: Test migrations, tenant isolation and readiness with PostgreSQL
         run: |
           set -euo pipefail
           export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
-          export DATABASE_URL="postgresql://fraud_engine:${POSTGRES_PASSWORD}@127.0.0.1:5542/fraud_engine"
+          export POSTGRES_RUNTIME_PASSWORD="$(openssl rand -hex 24)"
+          export MIGRATION_DATABASE_URL="postgresql://fraud_engine:${POSTGRES_PASSWORD}@127.0.0.1:5542/fraud_engine"
+          export DATABASE_URL="postgresql://fraud_engine_app:${POSTGRES_RUNTIME_PASSWORD}@127.0.0.1:5542/fraud_engine"
           cleanup() {
             if [[ -n "${api_pid:-}" ]]; then
               kill -TERM "$api_pid" 2>/dev/null || true
@@ -37,6 +39,9 @@ jobs:
           }
           trap cleanup EXIT
           docker compose up -d --wait --wait-timeout 60 postgres
+          npm run db:migrate
+          npm run db:migrate
+          TENANT_TEST_DATABASE_URL="$DATABASE_URL" npm run test:tenant
           npm run test:integration
           node apps/api/dist/main.js &
           api_pid=$!
