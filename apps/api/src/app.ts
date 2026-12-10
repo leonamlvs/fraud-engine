@@ -45,6 +45,7 @@ export interface AppDependencies {
   assessmentAccess?: {
     read: AuthorizeService | undefined;
     write: AuthorizeService | undefined;
+    cancel?: AuthorizeService;
   };
   assessments?: AssessmentStore;
 }
@@ -100,42 +101,47 @@ class ServiceContextController {
   }
 }
 
+async function assessmentContext(
+  dependencies: AppDependencies,
+  action: "read" | "write" | "cancel",
+  headers: IncomingHttpHeaders,
+) {
+  const authorizer = dependencies.assessmentAccess?.[action];
+  const store = dependencies.assessments;
+  if (!authorizer || !store)
+    throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
+  const result = await serviceContext(authorizer, headers);
+  if (result.status === 401)
+    throw new AssessmentProblem(401, "UNAUTHENTICATED");
+  if (result.status === 503)
+    throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
+  if (result.status !== 200 || !uuid.test(result.body.tenantId))
+    throw new AssessmentProblem(403, "FORBIDDEN");
+  return {
+    store,
+    scope: {
+      ...result.body,
+      tenantId: result.body.tenantId.toLowerCase(),
+      demo: null,
+    },
+  };
+}
+
 @Controller("v1/assessments")
 class AssessmentsController {
   constructor(
     @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
   ) {}
 
-  private async authorized(
-    action: "read" | "write",
-    headers: IncomingHttpHeaders,
-  ) {
-    const authorizer = this.dependencies.assessmentAccess?.[action];
-    const store = this.dependencies.assessments;
-    if (!authorizer || !store)
-      throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
-    const result = await serviceContext(authorizer, headers);
-    if (result.status === 401)
-      throw new AssessmentProblem(401, "UNAUTHENTICATED");
-    if (result.status === 503)
-      throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
-    if (result.status !== 200 || !uuid.test(result.body.tenantId))
-      throw new AssessmentProblem(403, "FORBIDDEN");
-    return {
-      store,
-      scope: {
-        ...result.body,
-        tenantId: result.body.tenantId.toLowerCase(),
-        demo: null,
-      },
-    };
-  }
-
   @Post()
   @Header("Cache-Control", "no-store")
   @HttpCode(202)
   async create(@Headers() headers: IncomingHttpHeaders, @Body() body: unknown) {
-    const { scope, store } = await this.authorized("write", headers);
+    const { scope, store } = await assessmentContext(
+      this.dependencies,
+      "write",
+      headers,
+    );
     const key = headers["idempotency-key"];
     if (!isIdentifier(key)) throw invalid();
     return store.create(scope, key, parseAssessment(body));
@@ -147,7 +153,11 @@ class AssessmentsController {
     @Headers() headers: IncomingHttpHeaders,
     @Query() query: unknown,
   ) {
-    const { scope, store } = await this.authorized("read", headers);
+    const { scope, store } = await assessmentContext(
+      this.dependencies,
+      "read",
+      headers,
+    );
     if (
       !isRecord(query) ||
       Object.keys(query).length !== 2 ||
@@ -165,7 +175,11 @@ class AssessmentsController {
   @Get(":id")
   @Header("Cache-Control", "no-store")
   async read(@Headers() headers: IncomingHttpHeaders, @Param("id") id: string) {
-    const { scope, store } = await this.authorized("read", headers);
+    const { scope, store } = await assessmentContext(
+      this.dependencies,
+      "read",
+      headers,
+    );
     if (!isIdentifier(id)) throw invalid();
     const found = uuid.test(id)
       ? await store.read(scope, { id: id.toLowerCase() })
@@ -175,11 +189,35 @@ class AssessmentsController {
   }
 }
 
+@Controller("internal/assessments")
+class AssessmentCancellationController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  @Post(":id/cancel")
+  @Header("Cache-Control", "no-store")
+  @HttpCode(204)
+  async cancel(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("id") id: string,
+  ) {
+    const { scope, store } = await assessmentContext(
+      this.dependencies,
+      "cancel",
+      headers,
+    );
+    if (!uuid.test(id) || !(await store.cancel(scope, id.toLowerCase())))
+      throw new AssessmentProblem(404, "ASSESSMENT_NOT_FOUND");
+  }
+}
+
 @Module({
   controllers: [
     HealthController,
     ServiceContextController,
     AssessmentsController,
+    AssessmentCancellationController,
   ],
 })
 class HealthModule {}
@@ -201,7 +239,7 @@ export async function createApp(
     catch(error: unknown, host: ArgumentsHost) {
       const http = host.switchToHttp();
       const request = http.getRequest<Request>();
-      if (!/^\/v1\/assessments(?:\/|$)/i.test(request.path))
+      if (!/^\/(?:v1|internal)\/assessments(?:\/|$)/i.test(request.path))
         return base.catch(error, host);
       const response = http.getResponse<Response>();
       let problem = error;

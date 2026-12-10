@@ -13,9 +13,11 @@ import {
 import {
   admitAssessment,
   auditDestination,
+  executionQuery,
   settleExecution,
   type Execution,
 } from "../persistence/assessment-work";
+import { callbackDestination } from "../messaging/callback";
 import { enqueueAssessmentMessage } from "../persistence/transactional-messaging";
 import { AssessmentProblem } from "./input";
 import { evaluate, parsePolicy } from "./policy";
@@ -41,7 +43,7 @@ type Acceptance = {
   generation: string;
 };
 export type Outcome = {
-  status: "AWAITING_REVIEW" | "COMPLETED" | "ERROR";
+  status: "AWAITING_REVIEW" | "COMPLETED" | "ERROR" | "CANCELLED";
   decision: "APPROVE" | "REVIEW" | "DECLINE" | null;
   score: number | null;
   reason_codes: string[];
@@ -74,16 +76,28 @@ async function publishResult(
   outcome: Outcome,
   traceparent = traceHeader(),
   decidedAt?: string,
+  decisionVersion = 1,
 ) {
-  const [saved] = await trx("public.assessment_result")
-    .insert({
-      ...scope,
-      assessment_id: details.assessmentId,
-      decision_version: 1,
-      ...(decidedAt ? { decided_at: decidedAt } : {}),
-      ...outcome,
-    })
-    .returning<{ decided_at: Date }[]>("decided_at");
+  const key = { ...scope, assessment_id: details.assessmentId };
+  const result = {
+    decision_version: decisionVersion,
+    decided_at: decidedAt ?? trx.raw("clock_timestamp()"),
+    ...outcome,
+  };
+  const table = trx("public.assessment_result");
+  const [saved] =
+    decisionVersion === 1
+      ? await table
+          .insert({ ...key, ...result })
+          .returning<{ decided_at: Date }[]>("decided_at")
+      : await table
+          .where({
+            ...key,
+            decision_version: decisionVersion - 1,
+            status: "AWAITING_REVIEW",
+          })
+          .update(result)
+          .returning<{ decided_at: Date }[]>("decided_at");
   if (!saved) throw new Error("Decision persistence failed");
   const eventId = randomUUID();
   await enqueueAssessmentMessage(trx, scope, {
@@ -91,10 +105,10 @@ async function publishResult(
     assessmentId: details.assessmentId,
     type: "risk.decision.v1",
     schemaVersion: 1,
-    aggregateVersion: 2,
+    aggregateVersion: decisionVersion + 1,
     correlationId: details.requestId,
     traceparent,
-    destinations: ["fe.callback.deliver.v1"],
+    destinations: [callbackDestination],
     payload: {
       schemaVersion: 1,
       eventId,
@@ -102,7 +116,7 @@ async function publishResult(
       ...details,
       status: outcome.status,
       decision: outcome.decision,
-      decisionVersion: 1,
+      decisionVersion,
       reasonCodes: outcome.reason_codes,
       occurredAt: saved.decided_at.toISOString(),
     },
@@ -287,6 +301,44 @@ export function createAssessmentStore(db: Knex) {
           decisionVersion: row.decision_version,
           reasonCodes: row.reason_codes ?? [],
         };
+      });
+    },
+    cancel(scope: IntegrationScope, id: string) {
+      return withIntegrationTransaction(db, scope, async (trx, identity) => {
+        const key = { ...identity, assessment_id: id };
+        const acceptance = await trx<Acceptance>("public.assessment_acceptance")
+          .where(key)
+          .first();
+        if (!acceptance) return false;
+        await trx.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [
+          JSON.stringify(["assessment-processing", id]),
+        ]);
+        const work = await executionQuery(trx, id).forUpdate().first();
+        const current = await trx("public.assessment_result")
+          .where(key)
+          .first<{ status: Outcome["status"]; decision_version: number }>(
+            "status",
+            "decision_version",
+          );
+        if (current && current.status !== "AWAITING_REVIEW") return true;
+        await publishResult(
+          trx,
+          identity,
+          correlation(acceptance),
+          {
+            status: "CANCELLED",
+            decision: null,
+            score: null,
+            reason_codes: ["ASSESSMENT_CANCELLED"],
+            explanation: { error: "ASSESSMENT_CANCELLED" },
+          },
+          undefined,
+          undefined,
+          (current?.decision_version ?? 0) + 1,
+        );
+        if (work && work.state !== "FINISHED")
+          await settleExecution(trx, identity.tenant_id, work);
+        return true;
       });
     },
     runNext(scope: IntegrationScope) {
