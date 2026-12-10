@@ -30,6 +30,11 @@ const scopeA = {
   integrationId: "assessment-test-a-" + randomUUID(),
   demo: null,
 };
+const scopeAOther = {
+  ...scopeA,
+  integrationId: "assessment-test-other-" + randomUUID(),
+};
+const demoSessions = [randomUUID(), randomUUID()];
 const scopeB = {
   tenantId: demoTenants.b,
   integrationId: "assessment-test-b-" + randomUUID(),
@@ -157,7 +162,11 @@ afterAll(async () => {
     await runtime?.close();
     if (admin) {
       await admin.transaction(async (trx) => {
-        const integrations = [scopeA.integrationId, scopeB.integrationId];
+        const integrations = [
+          scopeA.integrationId,
+          scopeAOther.integrationId,
+          scopeB.integrationId,
+        ];
         const executions = await trx("assessment_execution")
           .whereIn("integration_id", integrations)
           .delete()
@@ -189,6 +198,9 @@ afterAll(async () => {
         ]) {
           await trx(table).whereIn("integration_id", integrations).delete();
         }
+        await trx("demo_session_local")
+          .whereIn("session_id", demoSessions)
+          .delete();
       });
     }
   } finally {
@@ -593,38 +605,202 @@ test("the PostgreSQL scheduler runs the provider pipeline without a broker", asy
   }
 });
 
-test("velocity excludes the lower bound and orders equal timestamps by the persisted sequence", async () => {
+test("velocity preserves the lower bound, timestamp ties and its accept cutoff across retries", async () => {
   const customer = "synthetic-" + randomUUID();
   const before = await post(payload(customer)).expect(202);
+  const inside = await post(payload(customer)).expect(202);
   const at = await post(payload(customer)).expect(202);
-  const timestamp = "2090-01-01T12:00:00Z";
-  await admin("velocity_occurrence")
-    .where("assessment_id", before.body.assessmentId)
-    .update({
-      accepted_at: admin.raw("?::timestamptz - interval '1 hour'", [timestamp]),
-      observed_at: admin.raw("?::timestamptz - interval '1 hour'", [timestamp]),
-    });
-  await admin("velocity_occurrence")
-    .where("assessment_id", at.body.assessmentId)
-    .update({ accepted_at: timestamp });
-  const tied = await post(payload(customer)).expect(202);
-  const later = await post(payload(customer)).expect(202);
+  const cutoffTime = "2090-01-01T12:00:00.000123Z";
+  const occurrences = (id: string) =>
+    admin("velocity_occurrence").where("assessment_id", id);
+  await occurrences(before.body.assessmentId).update({
+    accepted_at: admin.raw("?::timestamptz - interval '1 hour'", [cutoffTime]),
+    observed_at: admin.raw("?::timestamptz - interval '1 hour'", [cutoffTime]),
+  });
+  await occurrences(inside.body.assessmentId).update({
+    accepted_at: admin.raw(
+      "?::timestamptz - interval '1 hour' + interval '1 microsecond'",
+      [cutoffTime],
+    ),
+  });
+  await occurrences(at.body.assessmentId).update({ accepted_at: cutoffTime });
+
+  const input = payload(customer);
+  const key = randomUUID();
+  const tied = await post(input, key).expect(202);
+  const id = tied.body.assessmentId as string;
+  const batch = await Promise.all(
+    Array.from({ length: 3 }, () => post(payload(customer)).expect(202)),
+  );
+  await post(input, key).expect(202, tied.body);
+  await post(input, randomUUID()).expect(202, tied.body);
+
+  const [cutoff] = await occurrences(id).select(
+    "accepted_seq",
+    admin.raw("accepted_at = ?::timestamptz AS same_timestamp", [cutoffTime]),
+    admin.raw("observed_at < accepted_at AS clock_was_behind"),
+  );
+  expect(cutoff).toEqual({
+    accepted_seq: "4",
+    same_timestamp: true,
+    clock_was_behind: true,
+  });
+  const laterIds = batch.map(({ body }) => body.assessmentId);
+  const later = await admin("velocity_occurrence")
+    .whereIn("assessment_id", laterIds)
+    .orderBy("accepted_seq")
+    .pluck("accepted_seq");
+  expect(later).toEqual(["5", "6", "7"]);
+  expect(await occurrences(id)).toHaveLength(1);
+
+  // Recompute against the persisted cutoff rather than the latest row of the subject.
+  const {
+    rows: [baseline],
+  } = await admin.raw(
+    `
+    SELECT count(*)::text AS count
+    FROM velocity_occurrence AS cutoff
+    JOIN velocity_occurrence AS subject USING (tenant_id, session_id, generation, integration_id, subject_hash)
+    WHERE cutoff.assessment_id = ?
+      AND subject.accepted_at > cutoff.accepted_at - interval '1 hour'
+      AND (subject.accepted_at, subject.accepted_seq) <= (cutoff.accepted_at, cutoff.accepted_seq)
+  `,
+    [id],
+  );
   await processPending();
+  expect(baseline.count).toBe("3");
   expect(
-    await admin("velocity_occurrence")
-      .where("assessment_id", tied.body.assessmentId)
-      .first(),
-  ).toMatchObject({ accepted_seq: "3", accepted_at: new Date(timestamp) });
-  expect(
-    await admin("assessment_snapshot")
-      .where("assessment_id", tied.body.assessmentId)
-      .first(),
-  ).toMatchObject({ orders_last_hour: "2" });
+    await admin("assessment_snapshot").where("assessment_id", id).first(),
+  ).toMatchObject({ orders_last_hour: baseline.count });
+  expect(await get(id).expect(200)).toMatchObject({
+    body: { decision: "APPROVE", decisionVersion: 1 },
+  });
   expect(
     await admin("assessment_snapshot")
-      .where("assessment_id", later.body.assessmentId)
-      .first(),
-  ).toMatchObject({ orders_last_hour: "3" });
+      .whereIn("assessment_id", laterIds)
+      .orderBy("orders_last_hour")
+      .pluck("orders_last_hour"),
+  ).toEqual(["4", "5", "6"]);
+  expect(
+    await admin("assessment_result")
+      .whereIn("assessment_id", laterIds)
+      .orderBy("score")
+      .pluck("decision"),
+  ).toEqual(["APPROVE", "REVIEW", "REVIEW"]);
+});
+
+test("a worker retry evaluates its original velocity after newer work finishes", async () => {
+  const customer = "synthetic-bureau-retry";
+  const acceptedFirst = await runtime.assessments.create(
+    scopeAOther,
+    randomUUID(),
+    payload(customer),
+  );
+  const id = acceptedFirst.assessmentId;
+  const execution = () =>
+    admin("assessment_execution").where("assessment_id", id);
+  await processPending(scopeAOther);
+  expect(await execution().first()).toMatchObject({
+    attempts: 1,
+    state: "RECEIVED",
+  });
+  await execution().update({
+    available_at: admin.raw("clock_timestamp() + interval '6 seconds'"),
+  });
+  const accepted = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      runtime.assessments.create(scopeAOther, randomUUID(), payload(customer)),
+    ),
+  );
+  const ids = accepted.map(({ assessmentId }) => assessmentId);
+  await vi.waitFor(
+    async () => {
+      await processPending(scopeAOther);
+      expect(
+        await admin("assessment_result").whereIn("assessment_id", ids),
+      ).toHaveLength(4);
+    },
+    { timeout: 4000, interval: 80 },
+  );
+  expect(
+    await admin("assessment_result")
+      .whereIn("assessment_id", ids)
+      .where("decision", "REVIEW"),
+  ).toHaveLength(1);
+  expect(await execution().first()).toMatchObject({
+    attempts: 1,
+    state: "RECEIVED",
+  });
+
+  await execution().update({ available_at: admin.raw("clock_timestamp()") });
+  await processPending(scopeAOther);
+  const persisted = await admin("assessment_snapshot")
+    .where("assessment_id", id)
+    .first();
+  expect(persisted.orders_last_hour).toBe("1");
+  expect(await runtime.assessments.read(scopeAOther, { id })).toMatchObject({
+    decision: "APPROVE",
+    decisionVersion: 1,
+  });
+  expect(await execution().first()).toMatchObject({
+    attempts: 2,
+    state: "FINISHED",
+  });
+});
+
+test("velocity namespaces isolate each tenant, integration, subject, session and generation", async () => {
+  const [firstSession, otherSession] = demoSessions;
+  assert(firstSession && otherSession);
+  const first = { ...scopeA, demo: { sessionId: firstSession, generation: 1 } };
+  const anotherSession = {
+    ...scopeA,
+    demo: { sessionId: otherSession, generation: 1 },
+  };
+  await admin("demo_session_local").insert(
+    demoSessions.map((session_id) => ({
+      tenant_id: scopeA.tenantId,
+      session_id,
+      current_generation: 1,
+      state: "READY",
+      seed_version: "synthetic",
+      expires_at: admin.raw("clock_timestamp() + interval '1 hour'"),
+    })),
+  );
+  const customer = "synthetic-" + randomUUID();
+  const add = async (scope: IntegrationScope, subjectRef = customer) => {
+    const accepted = await runtime.assessments.create(
+      scope,
+      randomUUID(),
+      payload(subjectRef),
+    );
+    const snapshot = await admin("assessment_snapshot")
+      .where("assessment_id", accepted.assessmentId)
+      .first();
+    expect(snapshot).toMatchObject({
+      tenant_id: scope.tenantId,
+      integration_id: scope.integrationId,
+      generation: String(scope.demo?.generation ?? 0),
+    });
+    return snapshot.orders_last_hour;
+  };
+  expect(await add(scopeA)).toBe("1");
+  expect(await add(scopeA)).toBe("2");
+  expect(await add(scopeA, "synthetic-" + randomUUID())).toBe("1");
+  expect(await add(scopeAOther)).toBe("1");
+  expect(await add({ ...scopeA, tenantId: scopeB.tenantId })).toBe("1");
+  expect(await add(first)).toBe("1");
+  expect(await add(first)).toBe("2");
+  expect(await add(anotherSession)).toBe("1");
+  await admin("demo_session_local")
+    .where({ tenant_id: scopeA.tenantId, session_id: firstSession })
+    .update({ current_generation: 2 });
+  await expect(add(first)).rejects.toThrow(
+    "Demo session generation is unavailable",
+  );
+  expect(
+    await add({ ...first, demo: { sessionId: firstSession, generation: 2 } }),
+  ).toBe("1");
+  expect(await add(scopeA)).toBe("3");
 });
 
 test("accepted work keeps its original policy revision and an expired assessment publishes an error", async () => {
