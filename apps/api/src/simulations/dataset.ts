@@ -3,15 +3,19 @@ import type { evaluate } from "../assessments/policy";
 type Signals = Readonly<Record<keyof Parameters<typeof evaluate>[1], number>>;
 type Label = "FRAUD" | "LEGITIMATE";
 
-const maxSeed = 0xffff_ffff;
-const maxSize = 10_000;
+export const maxSimulationSeed = 0xffff_ffff;
+export const maxSimulationSize = 10_000;
+export const defaultSimulationSeed = 42;
 
-export function createSyntheticDataset(seed = 42, size = maxSize) {
-  if (!Number.isInteger(seed) || seed < 0 || seed > maxSeed)
+export function createSyntheticDataset(
+  seed = defaultSimulationSeed,
+  size = maxSimulationSize,
+) {
+  if (!Number.isInteger(seed) || seed < 0 || seed > maxSimulationSeed)
     throw new RangeError("Seed must be an unsigned 32-bit integer");
-  if (!Number.isInteger(size) || size < 1 || size > maxSize)
+  if (!Number.isInteger(size) || size < 1 || size > maxSimulationSize)
     throw new RangeError(
-      `Dataset size must be an integer from 1 to ${maxSize}`,
+      `Dataset size must be an integer from 1 to ${maxSimulationSize}`,
     );
 
   // Keep the random sequence and generation order stable for this dataset version.

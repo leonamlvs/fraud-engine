@@ -2,21 +2,36 @@ import { evaluate, parsePolicy } from "../assessments/policy";
 import { createSyntheticDataset } from "./dataset";
 
 type Revision = Readonly<{ version: string; definition: unknown }>;
-type Decision = NonNullable<ReturnType<typeof evaluate>["decision"]>;
+type Outcome = ReturnType<typeof evaluate>;
 type Label = ReturnType<typeof createSyntheticDataset>["labels"][number];
 
 function tally() {
   return {
     counts: { APPROVE: 0, REVIEW: 0, DECLINE: 0 },
     confusionMatrix: { tp: 0, fp: 0, tn: 0, fn: 0 },
+    scoreDistribution: Array.from({ length: 10 }, (_, index) => ({
+      from: index * 10,
+      to: index === 9 ? 100 : index * 10 + 9,
+      FRAUD: 0,
+      LEGITIMATE: 0,
+    })),
+    reasons: new Map<string, { id: string; reason: string; count: number }>(),
   };
 }
 
 function record(
   result: ReturnType<typeof tally>,
-  decision: Decision,
+  { decision, score, reasons }: Outcome,
   label: Label,
 ) {
+  if (decision === null || score === null)
+    throw new Error("Synthetic dataset lacks a required policy signal");
+  result.scoreDistribution[Math.min(9, Math.floor(score / 10))]![label]++;
+  for (const { id, reason } of reasons) {
+    const existing = result.reasons.get(id);
+    if (existing) existing.count++;
+    else result.reasons.set(id, { id, reason, count: 1 });
+  }
   result.counts[decision]++;
   if (decision === "REVIEW") return;
 
@@ -40,7 +55,12 @@ function summarize(
   const { tp, fp, tn, fn } = result.confusionMatrix;
   return {
     version,
-    ...result,
+    counts: result.counts,
+    confusionMatrix: result.confusionMatrix,
+    scoreDistribution: result.scoreDistribution,
+    reasons: Array.from(result.reasons.values()).sort((a, b) =>
+      a.id < b.id ? -1 : 1,
+    ),
     metrics: {
       falsePositiveRate: rate(fp, fp + tn),
       falseNegativeRate: rate(fn, fn + tp),
@@ -66,12 +86,9 @@ export function compareSyntheticPolicies(
   for (const [index, signals] of dataset.inputs.entries()) {
     const outcomeA = evaluate(policyA, signals);
     const outcomeB = evaluate(policyB, signals);
-    if (outcomeA.decision === null || outcomeB.decision === null)
-      throw new Error("Synthetic dataset lacks a required policy signal");
-
     const label = dataset.labels[index]!;
-    record(resultA, outcomeA.decision, label);
-    record(resultB, outcomeB.decision, label);
+    record(resultA, outcomeA, label);
+    record(resultB, outcomeB, label);
   }
 
   return {

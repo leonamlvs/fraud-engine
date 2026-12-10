@@ -47,6 +47,7 @@ import {
   type PolicyGovernance,
 } from "./governance/service";
 import { parsePolicyCommand, parsePolicyDraft } from "./governance/input";
+import { parseSimulation, type Simulations } from "./simulations/service";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
 
@@ -70,6 +71,7 @@ export interface AppDependencies {
     store: PolicyGovernance;
     authorize: ReturnType<typeof createPolicyAuthorization>;
   };
+  simulations?: Simulations;
 }
 
 const APP_DEPENDENCIES = Symbol("APP_DEPENDENCIES");
@@ -340,6 +342,26 @@ class ReviewCasesController {
   }
 }
 
+async function policyActor(
+  operator: OperatorSession,
+  authorize: ReturnType<typeof createPolicyAuthorization>,
+  request: Request,
+  write: boolean,
+) {
+  if (write && !operator.sameOrigin(request))
+    throw new AssessmentProblem(403, "POLICY_FORBIDDEN");
+  const access = await operator.authorize(request, policyRoles);
+  if ("status" in access) {
+    const codes = {
+      401: "OPERATOR_LOGIN_REQUIRED",
+      403: "POLICY_FORBIDDEN",
+      503: "POLICY_UNAVAILABLE",
+    };
+    throw new AssessmentProblem(access.status, codes[access.status]);
+  }
+  return authorize(access.subject, access.roles);
+}
+
 @Controller("v1/admin/policies")
 class PolicyController {
   constructor(
@@ -350,20 +372,9 @@ class PolicyController {
     const { operator, governance } = this.dependencies;
     if (!operator || !governance)
       throw new AssessmentProblem(404, "POLICY_NOT_FOUND");
-    if (write && !operator.sameOrigin(request))
-      throw new AssessmentProblem(403, "POLICY_FORBIDDEN");
-    const access = await operator.authorize(request, policyRoles);
-    if ("status" in access) {
-      const codes = {
-        401: "OPERATOR_LOGIN_REQUIRED",
-        403: "POLICY_FORBIDDEN",
-        503: "POLICY_UNAVAILABLE",
-      };
-      throw new AssessmentProblem(access.status, codes[access.status]);
-    }
     return {
       store: governance.store,
-      actor: await governance.authorize(access.subject, access.roles),
+      actor: await policyActor(operator, governance.authorize, request, write),
     };
   }
 
@@ -399,6 +410,35 @@ class PolicyController {
   }
 }
 
+@Controller("v1/simulations")
+class SimulationsController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  private async authorized(request: Request, run: boolean) {
+    const { operator, governance, simulations } = this.dependencies;
+    if (!operator || !governance || !simulations)
+      throw new AssessmentProblem(404, "SIMULATION_NOT_FOUND");
+    return {
+      simulations,
+      actor: await policyActor(operator, governance.authorize, request, run),
+    };
+  }
+
+  @Get()
+  async options(@Req() request: Request) {
+    const { simulations, actor } = await this.authorized(request, false);
+    return simulations.options(actor);
+  }
+
+  @Post()
+  async run(@Req() request: Request, @Body() body: unknown) {
+    const { simulations, actor } = await this.authorized(request, true);
+    return simulations.run(actor, parseSimulation(body));
+  }
+}
+
 @Module({
   controllers: [
     HealthController,
@@ -407,6 +447,7 @@ class PolicyController {
     AssessmentCancellationController,
     ReviewCasesController,
     PolicyController,
+    SimulationsController,
   ],
 })
 class HealthModule {}
@@ -424,7 +465,7 @@ export async function createApp(
   app.use(requestTelemetry(dependencies.tracer, dependencies.logger));
   if (dependencies.operator) app.use("/admin", dependencies.operator.router);
   app.use(
-    "/v1/admin",
+    ["/v1/admin", "/v1/simulations"],
     (_request: Request, response: Response, next: NextFunction) => {
       response.set("Cache-Control", "no-store");
       next();
@@ -436,7 +477,9 @@ export async function createApp(
     catch(error: unknown, host: ArgumentsHost) {
       const http = host.switchToHttp();
       const request = http.getRequest<Request>();
+      const simulationRoute = /^\/v1\/simulations(?:\/|$)/i.test(request.path);
       if (
+        !simulationRoute &&
         !/^\/(?:v1\/admin\/(?:review-cases|policies)|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
           request.path,
         )
@@ -455,15 +498,21 @@ export async function createApp(
         else if (status === 404)
           problem = new AssessmentProblem(
             404,
-            policyRoute ? "POLICY_NOT_FOUND" : "ASSESSMENT_NOT_FOUND",
+            simulationRoute
+              ? "SIMULATION_NOT_FOUND"
+              : policyRoute
+                ? "POLICY_NOT_FOUND"
+                : "ASSESSMENT_NOT_FOUND",
           );
       }
       if (!(problem instanceof AssessmentProblem)) {
-        const code = policyRoute
-          ? "POLICY_UNAVAILABLE"
-          : request.path.startsWith("/v1/admin/")
-            ? "REVIEW_UNAVAILABLE"
-            : "ASSESSMENT_UNAVAILABLE";
+        const code = simulationRoute
+          ? "SIMULATION_UNAVAILABLE"
+          : policyRoute
+            ? "POLICY_UNAVAILABLE"
+            : request.path.startsWith("/v1/admin/")
+              ? "REVIEW_UNAVAILABLE"
+              : "ASSESSMENT_UNAVAILABLE";
         dependencies.logger.warn({ code }, "Assessment operation failed");
         problem = new AssessmentProblem(503, code);
       }

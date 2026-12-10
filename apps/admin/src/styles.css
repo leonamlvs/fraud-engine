@@ -76,3 +76,87 @@ main > .ant-alert {
 .policy-actions {
   margin-block: 16px;
 }
+
+.simulation-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.simulation-controls label {
+  display: grid;
+  gap: 6px;
+}
+
+.simulation-controls > * {
+  min-width: 0;
+}
+
+.simulation-controls .ant-input-number,
+.simulation-controls .ant-select {
+  width: 100%;
+}
+
+.simulation-status {
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.simulation-counts,
+.simulation-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100px, 100%), 1fr));
+  gap: 8px;
+  margin-block: 16px;
+}
+
+.simulation-counts div,
+.simulation-metrics div {
+  background: #f4f7f5;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.simulation-counts dd,
+.simulation-metrics dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.simulation-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block: 14px;
+}
+
+.simulation-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 6px;
+}
+
+.simulation-table th,
+.simulation-table td {
+  border-bottom: 1px solid #dce6e0;
+  text-align: left;
+  padding: 6px 4px;
+}
+
+.simulation-bar {
+  display: block;
+  height: 5px;
+  background: #e8eeeb;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.simulation-bar span {
+  display: block;
+  height: 100%;
+  background: #287461;
+}
+
+.simulation-bar.fraud span {
+  background: #a84630;
+}

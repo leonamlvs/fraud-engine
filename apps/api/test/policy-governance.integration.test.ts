@@ -23,6 +23,7 @@ const port = Number(process.env.GOVERNANCE_PORT ?? "53402");
 const origin = "http://127.0.0.1:" + port;
 const issuer = `http://127.0.0.1:${process.env.KEYCLOAK_PORT ?? "8182"}/realms/fraud-engine-local`;
 const api = origin + "/v1/admin/policies";
+const simulationApi = origin + "/v1/simulations";
 const subjects = {
   author: "61065d72-975d-4288-9087-f4291a350b3e",
   approver: "db6b7b6b-977d-464c-939a-8ef308fa4250",
@@ -501,4 +502,198 @@ test("Keycloak operators propose, approve and activate policies with a permanent
       .where({ tenant_id: demoTenants.a, version: current.version })
       .delete(),
   ).rejects.toMatchObject({ code: "23514" });
+}, 45_000);
+
+test("the simulator compares immutable policies in the browser, enforces tenant quotas and only writes simulation data", async () => {
+  const [author, reviewer, buyer] = await Promise.all([
+    login("synthetic-policy-author", "KEYCLOAK_POLICY_AUTHOR_PASSWORD"),
+    login("synthetic-policy-approver", "KEYCLOAK_POLICY_APPROVER_PASSWORD"),
+    login("synthetic-user", "KEYCLOAK_SYNTHETIC_PASSWORD", 403),
+  ]);
+  const privateVersion = "simulation-tenant-b-" + randomUUID();
+  await admin("assessment_policy_revision").insert({
+    tenant_id: demoTenants.b,
+    version: privateVersion,
+    definition: providerPolicy.definition,
+  });
+  const operationalTables = [
+    "assessment_acceptance",
+    "assessment_snapshot",
+    "assessment_execution",
+    "assessment_result",
+    "assessment_provider_attempt",
+    "assessment_tenant_load",
+    "velocity_occurrence",
+    "assessment_policy_active",
+    "assessment_policy_revision",
+    "policy_activation",
+    "policy_change_audit",
+    "review_case",
+    "outbox",
+    "outbox_delivery",
+    "inbox",
+  ];
+  const snapshot = () =>
+    Promise.all(
+      operationalTables.map((table) =>
+        admin(table).orderByRaw("to_jsonb(??)::text", [table]).select("*"),
+      ),
+    );
+  const before = await snapshot();
+  const post = (page: Page, data: Record<string, unknown>) =>
+    page.request.post(simulationApi, { data, headers: { Origin: origin } });
+  const simulation = {
+    aVersion: providerPolicy.version,
+    bVersion: "synthetic-policy-v1",
+    size: 1000,
+    seed: 42,
+    thresholds: { review: 29, decline: 70 },
+  };
+  expect((await buyer.request.get(simulationApi)).status()).toBe(403);
+  expect((await post(buyer, simulation)).status()).toBe(403);
+  expect(
+    (await author.request.post(simulationApi, { data: simulation })).status(),
+  ).toBe(403);
+  expect(
+    (
+      await author.request.get(simulationApi, {
+        headers: { "X-Tenant-Id": demoTenants.b },
+      })
+    ).status(),
+  ).toBe(403);
+  const options = await author.request.get(simulationApi);
+  expect(options.status()).toBe(200);
+  expect(options.headers()["cache-control"]).toBe("no-store");
+  expect((await options.json()).revisions).not.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ version: privateVersion }),
+    ]),
+  );
+  expect(
+    (await post(author, { ...simulation, bVersion: privateVersion })).status(),
+  ).toBe(404);
+  expect((await post(author, { ...simulation, size: 10001 })).status()).toBe(
+    400,
+  );
+  expect(
+    (
+      await post(author, {
+        ...simulation,
+        thresholds: { review: 70, decline: 70 },
+      })
+    ).status(),
+  ).toBe(400);
+  expect(
+    (await post(author, { ...simulation, labels: ["FRAUD"] })).status(),
+  ).toBe(400);
+  expect(await admin("simulation_quota")).toHaveLength(0);
+
+  await author.getByRole("tab", { name: "Simulação A/B" }).click();
+  await browserExpect(
+    author.getByRole("heading", { name: "Comparar políticas A/B" }),
+  ).toBeVisible();
+  await author.getByRole("combobox", { name: "Versão B" }).click();
+  await author
+    .getByRole("option", { name: "synthetic-policy-v1", exact: true })
+    .click();
+  await author
+    .getByRole("spinbutton", { name: "Casos sintéticos" })
+    .fill("1000");
+  await author
+    .getByRole("slider", { name: "Limite de revisão de B" })
+    .press("ArrowLeft");
+  await browserExpect(
+    author.getByRole("slider", { name: "Limite de revisão de B" }),
+  ).toHaveAttribute("aria-valuenow", "29");
+  const responsePromise = author.waitForResponse(
+    (response) =>
+      response.url() === simulationApi &&
+      response.request().method() === "POST",
+  );
+  await author.getByRole("button", { name: "Executar simulação" }).click();
+  const response = await responsePromise;
+  expect(response.status()).toBe(201);
+  expect(response.headers()["cache-control"]).toBe("no-store");
+  const first = await response.json();
+  expect(first.kind).toBe("SYNTHETIC_SIMULATION");
+  expect(first.result.b.thresholds).toEqual(simulation.thresholds);
+  expect(first.result.b.confusionMatrix).toEqual({
+    tp: 92,
+    fp: 133,
+    tn: 356,
+    fn: 30,
+  });
+  await browserExpect(
+    author.getByRole("table", { name: "Matriz de confusão" }),
+  ).toHaveCount(2);
+  await browserExpect(
+    author.getByRole("table", {
+      name: "Distribuição do score por classe real",
+    }),
+  ).toHaveCount(2);
+  await browserExpect(
+    author.getByRole("heading", { name: "Motivos acionados" }),
+  ).toHaveCount(2);
+  await author.setViewportSize({ width: 375, height: 800 });
+  await browserExpect
+    .poll(() => author.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(375);
+
+  const again = await post(author, simulation);
+  expect(again.status()).toBe(201);
+  const second = await again.json();
+  expect(second.result).toEqual(first.result);
+  expect(second.runId).not.toBe(first.runId);
+  expect(
+    await admin("simulation_run").where({ id: first.runId }).first(),
+  ).toMatchObject({
+    tenant_id: demoTenants.a,
+    actor_subject: subjects.author,
+    report: first.result,
+  });
+
+  await admin("simulation_quota")
+    .where({ tenant_id: demoTenants.a })
+    .update({
+      used: 19,
+      window_start: admin.raw("clock_timestamp() + interval '5 minutes'"),
+    });
+  const raced = await Promise.all([
+    post(author, simulation),
+    post(author, simulation),
+  ]);
+  expect(raced.map((entry) => entry.status()).sort()).toEqual([201, 429]);
+  expect(await raced.find((entry) => entry.status() === 429)!.json()).toEqual({
+    code: "SIMULATION_QUOTA_EXHAUSTED",
+  });
+  expect(
+    await admin("simulation_run").where({ tenant_id: demoTenants.a }),
+  ).toHaveLength(3);
+
+  try {
+    await grant(demoTenants.b);
+    expect(
+      (
+        await post(reviewer, { ...simulation, bVersion: privateVersion })
+      ).status(),
+    ).toBe(201);
+    const isolated = await withTenantTransaction(appDb, demoTenants.b, (trx) =>
+      trx("simulation_run").where({ id: first.runId }),
+    );
+    expect(isolated).toHaveLength(0);
+  } finally {
+    await grant();
+  }
+  await admin("simulation_quota")
+    .where({ tenant_id: demoTenants.a })
+    .update({
+      window_start: admin.raw("clock_timestamp() - interval '10 minutes'"),
+    });
+  expect((await post(author, simulation)).status()).toBe(201);
+  expect(
+    await admin("simulation_quota")
+      .where({ tenant_id: demoTenants.a })
+      .first("used"),
+  ).toEqual({ used: 1 });
+  expect(await snapshot()).toEqual(before);
 }, 45_000);

@@ -29,6 +29,21 @@ test("a seeded comparison is reproducible and accounts for every case in each re
     expect(Math.min(APPROVE, REVIEW, DECLINE)).toBeGreaterThan(0);
     expect(APPROVE + REVIEW + DECLINE).toBe(options.size);
   }
+  for (const { scoreDistribution, reasons } of [result.a, result.b]) {
+    expect(scoreDistribution).toHaveLength(10);
+    expect(scoreDistribution.reduce((total, bin) => total + bin.FRAUD, 0)).toBe(
+      226,
+    );
+    expect(
+      scoreDistribution.reduce((total, bin) => total + bin.LEGITIMATE, 0),
+    ).toBe(774);
+    expect(reasons).toContainEqual(
+      expect.objectContaining({
+        id: "velocity-review",
+        reason: "HIGH_VELOCITY",
+      }),
+    );
+  }
   const swapped = compareSyntheticPolicies(
     providerPolicy,
     initialPolicy,
@@ -84,7 +99,15 @@ test("metrics without a denominator are null while valid zeros stay numeric", ()
   const reviewPolicy = { ...initialPolicy.definition, rules: [reviewRule] };
   const declinePolicy = {
     ...reviewPolicy,
-    rules: [{ ...reviewRule, action: "DECLINE" }],
+    rules: [
+      {
+        ...reviewRule,
+        id: "always-decline",
+        action: "DECLINE",
+        score: 100,
+        reason: "SYNTHETIC_DECLINE",
+      },
+    ],
   };
   const { a, b } = compareSyntheticPolicies(
     { version: "review", definition: reviewPolicy },
@@ -102,6 +125,15 @@ test("metrics without a denominator are null while valid zeros stay numeric", ()
   });
   expect(b.metrics.precision).toEqual({ denominator: 1, value: 0 });
   expect(b.metrics.recall).toEqual({ denominator: 0, value: null });
+  expect(b.scoreDistribution.at(-1)).toEqual({
+    from: 90,
+    to: 100,
+    FRAUD: 0,
+    LEGITIMATE: 1,
+  });
+  expect(b.reasons).toEqual([
+    { id: "always-decline", reason: "SYNTHETIC_DECLINE", count: 1 },
+  ]);
 });
 
 test("an invalid revision is rejected before either policy is evaluated", () => {
