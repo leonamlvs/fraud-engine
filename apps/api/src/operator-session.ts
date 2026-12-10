@@ -16,7 +16,8 @@ type Session = {
   expires: number;
 };
 
-export type OperatorAccess = { subject: string } | { status: 401 | 403 | 503 };
+export type OperatorAccess =
+  { subject: string; roles: string[] } | { status: 401 | 403 | 503 };
 
 function opaque() {
   return randomBytes(32).toString("base64url");
@@ -55,7 +56,7 @@ function endpoint(value: string | undefined, local: boolean, origin: boolean) {
 export function createOperatorSession(
   env: NodeJS.ProcessEnv,
   clientId: string,
-  role: string,
+  allowedRoles: readonly string[],
 ) {
   if (!env.ADMIN_PUBLIC_ORIGIN && !env.ADMIN_OIDC_ISSUER) return undefined;
   const local = env.NODE_ENV !== "production";
@@ -99,7 +100,10 @@ export function createOperatorSession(
       if (entry.expires <= now) sessions.delete(key);
   }
 
-  async function authorize(request: Request): Promise<OperatorAccess> {
+  async function authorize(
+    request: Request,
+    requiredRoles = allowedRoles,
+  ): Promise<OperatorAccess> {
     if (
       request.headers["x-demo-context"] !== undefined ||
       request.headers["x-tenant-id"] !== undefined ||
@@ -130,12 +134,13 @@ export function createOperatorSession(
         if (id) sessions.delete(id);
         return { status: 401 };
       }
-      if (
-        !Array.isArray(claims.operator_roles) ||
-        !claims.operator_roles.includes(role)
-      )
+      const tokenRoles = claims.operator_roles;
+      const roles = Array.isArray(tokenRoles)
+        ? allowedRoles.filter((role) => tokenRoles.includes(role))
+        : [];
+      if (!requiredRoles.some((role) => roles.includes(role)))
         return { status: 403 };
-      return { subject: session.subject };
+      return { subject: session.subject, roles };
     } catch {
       return { status: 503 };
     }
@@ -285,7 +290,7 @@ export function createOperatorSession(
       reject(response, result.status);
       return;
     }
-    response.json({ authorized: true });
+    response.json({ authorized: true, roles: result.roles });
   });
   router.use(
     express.static(join(__dirname, "../../admin/dist"), {

@@ -39,7 +39,7 @@ function closed(
   );
 }
 
-function isSignal(value: unknown): value is Signal {
+export function isSignal(value: unknown): value is Signal {
   return signalNames.some((field) => field === value);
 }
 

@@ -15,10 +15,14 @@ export type Language = "pt" | "en";
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, cache: "no-store" });
-  if (!response.ok)
+  if (!response.ok) {
+    const problem = (await response.json().catch(() => undefined)) as
+      { code?: string } | undefined;
     throw Object.assign(new Error("Request failed"), {
       statusCode: response.status,
+      code: problem?.code,
     });
+  }
   return response.json() as Promise<T>;
 }
 
@@ -41,7 +45,7 @@ export function Panel({
   children,
 }: {
   title: Record<Language, string>;
-  children: (lang: Language) => ReactNode;
+  children: (lang: Language, roles: string[]) => ReactNode;
 }) {
   return (
     <ConfigProvider
@@ -68,7 +72,7 @@ function Operator({
   children,
 }: {
   title: Record<Language, string>;
-  children: (lang: Language) => ReactNode;
+  children: (lang: Language, roles: string[]) => ReactNode;
 }) {
   const [language, setLanguage] = useState<Language>("pt");
   const pt = language === "pt";
@@ -76,11 +80,13 @@ function Operator({
     document.documentElement.lang = pt ? "pt-BR" : "en";
     document.title = title[language];
   }, [language, pt, title]);
-  const { result, query } = useCustom<{ authorized: boolean }>({
-    url: "/admin/auth/session",
-    method: "get",
-    queryOptions: { retry: false, refetchInterval: 30_000 },
-  });
+  const { result, query } = useCustom<{ authorized: boolean; roles: string[] }>(
+    {
+      url: "/admin/auth/session",
+      method: "get",
+      queryOptions: { retry: false, refetchInterval: 30_000 },
+    },
+  );
   const [logoutError, setLogoutError] = useState(false);
 
   async function logout() {
@@ -153,7 +159,7 @@ function Operator({
             </Button>
           </div>
         ) : result.data?.authorized ? (
-          children(language)
+          children(language, result.data.roles)
         ) : null}
       </main>
     </Layout>

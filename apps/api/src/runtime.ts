@@ -1,5 +1,10 @@
 import { createOperatorSession } from "./operator-session";
 import { createReviewAuthorization, createReviewDesk } from "./reviews/service";
+import {
+  createPolicyAuthorization,
+  createPolicyGovernance,
+  policyRoles,
+} from "./governance/service";
 import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import knex from "knex";
 import { Pool } from "pg";
@@ -127,18 +132,26 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     pool: { min: 0, max: 8 },
     acquireConnectionTimeout: 3000,
   });
-  const operator = createOperatorSession(
-    env,
-    "fraud-engine-operator",
-    "risk-analyst",
-  );
-  if (operator && !env.ADMIN_REVIEW_GRANTS_FILE)
-    throw new Error("Review grant registry is required");
+  const reviewGrants = env.ADMIN_REVIEW_GRANTS_FILE;
+  const policyGrants = env.ADMIN_POLICY_GRANTS_FILE;
+  const operator = createOperatorSession(env, "fraud-engine-operator", [
+    ...(reviewGrants ? ["risk-analyst"] : []),
+    ...(policyGrants ? policyRoles : []),
+  ]);
+  if (operator && !reviewGrants && !policyGrants)
+    throw new Error("An operator grant registry is required");
   const reviews =
-    operator && env.ADMIN_REVIEW_GRANTS_FILE
+    operator && reviewGrants
       ? {
           desk: createReviewDesk(database),
-          authorize: createReviewAuthorization(env.ADMIN_REVIEW_GRANTS_FILE),
+          authorize: createReviewAuthorization(reviewGrants),
+        }
+      : undefined;
+  const governance =
+    operator && policyGrants
+      ? {
+          store: createPolicyGovernance(database),
+          authorize: createPolicyAuthorization(policyGrants),
         }
       : undefined;
   const store = createAssessmentStore(database, concurrency);
@@ -274,6 +287,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     assessmentAccess,
     operator,
     reviews,
+    governance,
     startAssessments() {
       scheduler.start();
       if (relay) relay.start();

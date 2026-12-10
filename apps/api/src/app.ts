@@ -41,6 +41,12 @@ import type {
   ReviewCommand,
   ReviewDesk,
 } from "./reviews/service";
+import {
+  policyRoles,
+  type createPolicyAuthorization,
+  type PolicyGovernance,
+} from "./governance/service";
+import { parsePolicyCommand, parsePolicyDraft } from "./governance/input";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
 
@@ -59,6 +65,10 @@ export interface AppDependencies {
   reviews?: {
     desk: ReviewDesk;
     authorize: ReturnType<typeof createReviewAuthorization>;
+  };
+  governance?: {
+    store: PolicyGovernance;
+    authorize: ReturnType<typeof createPolicyAuthorization>;
   };
 }
 
@@ -236,7 +246,7 @@ class ReviewCasesController {
       throw new AssessmentProblem(404, "REVIEW_NOT_FOUND");
     if (write && !operator.sameOrigin(request))
       throw new AssessmentProblem(403, "REVIEW_FORBIDDEN");
-    const result = await operator.authorize(request);
+    const result = await operator.authorize(request, ["risk-analyst"]);
     if ("status" in result) {
       const codes = {
         401: "OPERATOR_LOGIN_REQUIRED",
@@ -330,6 +340,65 @@ class ReviewCasesController {
   }
 }
 
+@Controller("v1/admin/policies")
+class PolicyController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  private async authorized(request: Request, write = false) {
+    const { operator, governance } = this.dependencies;
+    if (!operator || !governance)
+      throw new AssessmentProblem(404, "POLICY_NOT_FOUND");
+    if (write && !operator.sameOrigin(request))
+      throw new AssessmentProblem(403, "POLICY_FORBIDDEN");
+    const access = await operator.authorize(request, policyRoles);
+    if ("status" in access) {
+      const codes = {
+        401: "OPERATOR_LOGIN_REQUIRED",
+        403: "POLICY_FORBIDDEN",
+        503: "POLICY_UNAVAILABLE",
+      };
+      throw new AssessmentProblem(access.status, codes[access.status]);
+    }
+    return {
+      store: governance.store,
+      actor: await governance.authorize(access.subject, access.roles),
+    };
+  }
+
+  @Get()
+  async list(@Req() request: Request) {
+    const { store, actor } = await this.authorized(request);
+    return store.list(actor);
+  }
+
+  @Post("changes")
+  async draft(@Req() request: Request, @Body() body: unknown) {
+    const { store, actor } = await this.authorized(request, true);
+    return store.draft(actor, parsePolicyDraft(body));
+  }
+
+  @Get("changes/:id")
+  async detail(@Req() request: Request, @Param("id") id: string) {
+    const { store, actor } = await this.authorized(request);
+    if (!uuid.test(id)) throw invalid();
+    return store.detail(actor, id.toLowerCase());
+  }
+
+  @Post("changes/:id/actions")
+  @HttpCode(200)
+  async change(
+    @Req() request: Request,
+    @Param("id") id: string,
+    @Body() body: unknown,
+  ) {
+    const { store, actor } = await this.authorized(request, true);
+    if (!uuid.test(id)) throw invalid();
+    return store.change(actor, id.toLowerCase(), parsePolicyCommand(body));
+  }
+}
+
 @Module({
   controllers: [
     HealthController,
@@ -337,6 +406,7 @@ class ReviewCasesController {
     AssessmentsController,
     AssessmentCancellationController,
     ReviewCasesController,
+    PolicyController,
   ],
 })
 class HealthModule {}
@@ -367,12 +437,13 @@ export async function createApp(
       const http = host.switchToHttp();
       const request = http.getRequest<Request>();
       if (
-        !/^\/(?:v1\/admin\/review-cases|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
+        !/^\/(?:v1\/admin\/(?:review-cases|policies)|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
           request.path,
         )
       )
         return base.catch(error, host);
       const response = http.getResponse<Response>();
+      const policyRoute = /^\/v1\/admin\/policies(?:\/|$)/i.test(request.path);
       let problem = error;
       if (error instanceof AssessmentIdempotencyConflict) {
         problem = new AssessmentProblem(409, "ASSESSMENT_CONFLICT");
@@ -382,12 +453,17 @@ export async function createApp(
           problem = new AssessmentProblem(413, "PAYLOAD_TOO_LARGE");
         else if (status === 400 || status === 415) problem = invalid();
         else if (status === 404)
-          problem = new AssessmentProblem(404, "ASSESSMENT_NOT_FOUND");
+          problem = new AssessmentProblem(
+            404,
+            policyRoute ? "POLICY_NOT_FOUND" : "ASSESSMENT_NOT_FOUND",
+          );
       }
       if (!(problem instanceof AssessmentProblem)) {
-        const code = request.path.startsWith("/v1/admin/")
-          ? "REVIEW_UNAVAILABLE"
-          : "ASSESSMENT_UNAVAILABLE";
+        const code = policyRoute
+          ? "POLICY_UNAVAILABLE"
+          : request.path.startsWith("/v1/admin/")
+            ? "REVIEW_UNAVAILABLE"
+            : "ASSESSMENT_UNAVAILABLE";
         dependencies.logger.warn({ code }, "Assessment operation failed");
         problem = new AssessmentProblem(503, code);
       }
