@@ -12,7 +12,8 @@ import request from "supertest";
 import type { INestApplication } from "@nestjs/common";
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { createApp } from "../src/app";
-import { demoTenants, initialPolicy } from "../src/assessments/policy-v1";
+import { demoTenants } from "../src/assessments/policy-v1";
+import { providerPolicy } from "../src/assessments/policy-v2";
 import {
   acceptAssessment,
   type ValidatedAssessment,
@@ -175,10 +176,12 @@ afterAll(async () => {
         }
         for (const table of [
           "outbox_delivery",
+          "inbox",
           "outbox",
           "review_action",
           "review_case",
           "assessment_result",
+          "assessment_provider_attempt",
           "assessment_snapshot",
           "velocity_occurrence",
           "idempotency_record",
@@ -477,6 +480,119 @@ test("five accepted occurrences apply the pinned velocity rule, with distinct de
   ).toHaveLength(1);
 }, 15_000);
 
+test("versioned providers persist normalized attempts and fail closed within the worker retry budget", async () => {
+  const fixtures = [
+    {
+      customer: "synthetic-bureau-adverse",
+      decision: "REVIEW",
+      statuses: ["OK"],
+    },
+    {
+      customer: "synthetic-bureau-invalid",
+      decision: null,
+      statuses: ["INVALID"],
+    },
+    {
+      customer: "synthetic-bureau-rate-limited",
+      decision: null,
+      statuses: ["RATE_LIMITED"],
+    },
+    {
+      customer: "synthetic-bureau-retry",
+      decision: "APPROVE",
+      statuses: ["RATE_LIMITED", "OK"],
+    },
+    {
+      customer: "synthetic-bureau-timeout",
+      decision: null,
+      statuses: ["TIMEOUT", "TIMEOUT", "TIMEOUT"],
+    },
+    {
+      customer: "synthetic-bureau-unavailable",
+      decision: null,
+      statuses: ["UNAVAILABLE", "UNAVAILABLE", "UNAVAILABLE"],
+    },
+  ] as const;
+  const accepted = await Promise.all(
+    fixtures.map(async (fixture) => ({
+      ...fixture,
+      id: (await post(payload(fixture.customer)).expect(202)).body
+        .assessmentId as string,
+    })),
+  );
+
+  await vi.waitFor(
+    async () => {
+      await processPending();
+      expect(
+        await admin("assessment_result").whereIn(
+          "assessment_id",
+          accepted.map(({ id }) => id),
+        ),
+      ).toHaveLength(accepted.length);
+    },
+    { timeout: 4500, interval: 80 },
+  );
+
+  for (const { id, decision, statuses } of accepted) {
+    const current = await get(id).expect(200);
+    expect(current.body).toMatchObject({ decision, decisionVersion: 1 });
+    expect(current.body).not.toHaveProperty("providers");
+    const records = await admin("assessment_provider_attempt")
+      .where({ assessment_id: id, provider: "bureau" })
+      .orderBy("attempt");
+    expect(records.map(({ status }) => status)).toEqual(statuses);
+    for (const [index, entry] of records.entries()) {
+      expect(entry).toMatchObject({
+        attempt: index + 1,
+        provider_version: "synthetic-v1",
+        cost_units: 1,
+      });
+      expect(entry.elapsed_ms).toBeGreaterThanOrEqual(0);
+      if (entry.status !== "OK") expect(entry.score).toBeNull();
+    }
+    const messages = await admin("outbox").where({
+      assessment_id: id,
+      type: "risk.decision.v1",
+    });
+    expect(messages).toHaveLength(1);
+    expect(messages[0].payload).not.toHaveProperty("providers");
+  }
+  const first = accepted[0];
+  assert(first);
+  const forbidden = await appDb("assessment_provider_attempt").where(
+    "assessment_id",
+    first.id,
+  );
+  expect(forbidden).toHaveLength(0);
+}, 10_000);
+
+test("the PostgreSQL scheduler runs the provider pipeline without a broker", async () => {
+  const worker = createRuntime({
+    DATABASE_URL: process.env.ASSESSMENT_HTTP_DATABASE_URL,
+    ASSESSMENT_TRANSPORT: "postgres",
+  });
+  try {
+    const result = await post(payload("synthetic-bureau-adverse")).expect(202);
+    const id = result.body.assessmentId as string;
+    worker.startAssessments();
+    await vi.waitFor(
+      async () => {
+        expect((await get(id).expect(200)).body).toMatchObject({
+          status: "AWAITING_REVIEW",
+          decision: "REVIEW",
+        });
+      },
+      { timeout: 3500, interval: 100 },
+    );
+    expect(
+      await admin("assessment_provider_attempt").where("assessment_id", id),
+    ).toHaveLength(3);
+  } finally {
+    await worker.close();
+  }
+});
+
 test("velocity excludes the lower bound and orders equal timestamps by the persisted sequence", async () => {
   const customer = "synthetic-" + randomUUID();
   const before = await post(payload(customer)).expect(202);
@@ -519,7 +635,7 @@ test("accepted work keeps its original policy revision and an expired assessment
     .update({ deadline_at: admin.fn.now() });
   const version = "reject-" + randomUUID();
   const definition = {
-    ...initialPolicy.definition,
+    ...providerPolicy.definition,
     rules: [
       {
         id: "deny",
@@ -540,7 +656,7 @@ test("accepted work keeps its original policy revision and an expired assessment
       .where("tenant_id", demoTenants.a)
       .update({ version });
     await admin("assessment_policy_revision")
-      .where({ tenant_id: demoTenants.a, version: initialPolicy.version })
+      .where({ tenant_id: demoTenants.a, version: providerPolicy.version })
       .update({ definition });
     await processPending();
     await get(accepted.body.assessmentId)
@@ -556,15 +672,15 @@ test("accepted work keeps its original policy revision and an expired assessment
       .first();
     expect(persisted.explanation).toMatchObject({
       error: "DEADLINE_EXCEEDED",
-      policyVersion: initialPolicy.version,
+      policyVersion: providerPolicy.version,
     });
   } finally {
     await admin("assessment_policy_revision")
-      .where({ tenant_id: demoTenants.a, version: initialPolicy.version })
-      .update({ definition: initialPolicy.definition });
+      .where({ tenant_id: demoTenants.a, version: providerPolicy.version })
+      .update({ definition: providerPolicy.definition });
     await admin("assessment_policy_active")
       .where("tenant_id", demoTenants.a)
-      .update({ version: initialPolicy.version });
+      .update({ version: providerPolicy.version });
     await admin("assessment_policy_revision")
       .where({ tenant_id: demoTenants.a, version })
       .delete();
