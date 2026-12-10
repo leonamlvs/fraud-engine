@@ -6,6 +6,8 @@ import { Pool } from "pg";
 import pino from "pino";
 import { createServiceAuthorizer } from "./service-auth";
 import { createAssessmentStore } from "./assessments/store";
+import { providerConcurrency } from "./assessments/providers";
+import type { IntegrationScope } from "./persistence/integration-scope";
 import {
   createAssessmentHandler,
   createDispatch,
@@ -92,6 +94,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
   const transport = env.ASSESSMENT_TRANSPORT ?? "postgres";
   if (transport !== "postgres" && transport !== "rabbitmq")
     throw new Error("ASSESSMENT_TRANSPORT must be postgres or rabbitmq");
+  const concurrency = providerConcurrency(env.ASSESSMENT_PROVIDER_CONCURRENCY);
   const endpoint =
     transport === "rabbitmq" ? rabbitEndpoint(env.RABBITMQ_URL) : undefined;
   const callbackTargets = loadCallbackTargets(env);
@@ -138,19 +141,30 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
           authorize: createReviewAuthorization(env.ADMIN_REVIEW_GRANTS_FILE),
         }
       : undefined;
-  const assessments = createAssessmentStore(database);
+  const store = createAssessmentStore(database, concurrency);
   const dispatch = createDispatch(database);
+  const execute = createAssessmentHandler(database);
+  const assessments = {
+    ...store,
+    async runNext(scope: IntegrationScope) {
+      if (await dispatch.recoverOne(scope)) return true;
+      const queued = await dispatch.reserve(scope);
+      if (!queued) return false;
+      await execute(queued.command, queued.correlationId);
+      return true;
+    },
+  };
   const outbox = createAssessmentOutbox(database);
   const scheduler = background(
     200,
     async () => {
-      await dispatch.tick(transport === "rabbitmq");
+      const queued = await dispatch.tick();
       if (transport === "postgres") {
-        for (const scope of await pendingScopes(database)) {
-          for (let count = 0; count < 4; count++) {
-            if (!(await assessments.runNext(scope))) break;
-          }
-        }
+        await Promise.all(
+          queued.map(({ command, correlationId }) =>
+            execute(command, correlationId),
+          ),
+        );
       }
     },
     () =>
@@ -221,18 +235,13 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
       (connection) => connection.createChannel(),
       async (channel) => {
         await declareAssessmentQueues(channel);
-        return consumeAssessments(
-          channel,
-          createAssessmentHandler(database),
-          (reason) => {
-            logger.warn(
-              { code: "ASSESSMENT_DELIVERY_FAILED", reason },
-              "Assessment delivery failed",
-            );
-            if (reason === "channel")
-              void channel.close().catch(() => undefined);
-          },
-        );
+        return consumeAssessments(channel, execute, (reason) => {
+          logger.warn(
+            { code: "ASSESSMENT_DELIVERY_FAILED", reason },
+            "Assessment delivery failed",
+          );
+          if (reason === "channel") void channel.close().catch(() => undefined);
+        });
       },
     );
   let stopConsumer: (() => Promise<void>) | undefined;

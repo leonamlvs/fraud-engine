@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { context, propagation, ROOT_CONTEXT, trace } from "@opentelemetry/api";
+import { context, propagation } from "@opentelemetry/api";
 import type { Knex } from "knex";
 import {
   acceptAssessment,
@@ -25,8 +25,12 @@ import {
   openReview,
 } from "../reviews/persistence";
 import { AssessmentProblem } from "./input";
-import { evaluate, parsePolicy } from "./policy";
-import { pipelineVersion, syntheticDeviceScore } from "./policy-v1";
+import { parsePolicy } from "./policy";
+import { providerPipelineVersion } from "./policy-v2";
+import {
+  defaultProviderConcurrency,
+  type ProviderConcurrency,
+} from "./providers";
 import { recordVelocity } from "./velocity";
 
 type Correlation = {
@@ -149,7 +153,10 @@ export function technicalError(
   };
 }
 
-export function createAssessmentStore(db: Knex) {
+export function createAssessmentStore(
+  db: Knex,
+  concurrency: ProviderConcurrency = defaultProviderConcurrency,
+) {
   return {
     async create(
       scope: IntegrationScope,
@@ -208,7 +215,8 @@ export function createAssessmentStore(db: Knex) {
             payload,
             policy_version: policy.version,
             policy_definition: definition,
-            pipeline_version: pipelineVersion,
+            pipeline_version: providerPipelineVersion,
+            provider_concurrency: concurrency,
             orders_last_hour: ordersLastHour,
             traceparent,
             deadline_at: trx("public.assessment_acceptance")
@@ -346,32 +354,6 @@ export function createAssessmentStore(db: Knex) {
         return true;
       });
     },
-    runNext(scope: IntegrationScope) {
-      return withIntegrationTransaction(db, scope, async (trx, identity) => {
-        const next = await trx<Execution>(
-          "public.assessment_execution as execution",
-        )
-          .join(
-            "public.assessment_snapshot as snapshot",
-            "snapshot.assessment_id",
-            "execution.assessment_id",
-          )
-          .where("execution.state", "RECEIVED")
-          .whereRaw("execution.available_at <= clock_timestamp()")
-          .orderBy(["snapshot.deadline_at", "execution.assessment_id"])
-          .forUpdate("execution")
-          .skipLocked()
-          .first<Execution>("execution.*");
-        if (!next) return false;
-        const snapshot = await loadSnapshot(trx, next.assessment_id);
-        const outcome =
-          (await remainingBudget(trx, next.assessment_id)) > 0
-            ? evaluateSnapshot(snapshot)
-            : technicalError("DEADLINE_EXCEEDED", policyEvidence(snapshot));
-        await persistExecution(trx, identity, next, snapshot, outcome);
-        return true;
-      });
-    },
   };
 }
 
@@ -380,6 +362,7 @@ export type AssessmentStore = ReturnType<typeof createAssessmentStore>;
 export type Snapshot = Acceptance & {
   orders_last_hour: string;
   pipeline_version: string;
+  provider_concurrency: ProviderConcurrency;
   policy_version: string;
   payload: ValidatedAssessment;
   policy_definition: unknown;
@@ -401,6 +384,7 @@ export async function loadSnapshot(
       "accepted.*",
       "snapshot.orders_last_hour",
       "snapshot.pipeline_version",
+      "snapshot.provider_concurrency",
       "snapshot.policy_version",
       "snapshot.payload",
       "snapshot.traceparent",
@@ -410,66 +394,11 @@ export async function loadSnapshot(
   return snapshot;
 }
 
-function policyEvidence(snapshot: Snapshot) {
+export function policyEvidence(snapshot: Snapshot) {
   return {
     policyVersion: snapshot.policy_version,
     pipelineVersion: snapshot.pipeline_version,
   };
-}
-
-export function evaluateSnapshot(snapshot: Snapshot): Outcome {
-  const tracer = trace.getTracer("fraud-engine.assessments");
-  const parent = snapshot.traceparent
-    ? propagation.extract(ROOT_CONTEXT, { traceparent: snapshot.traceparent })
-    : ROOT_CONTEXT;
-  return tracer.startActiveSpan(
-    "assessment.evaluate",
-    {
-      attributes: {
-        "assessment.id": snapshot.assessment_id,
-        "assessment.policy_version": snapshot.policy_version,
-      },
-    },
-    parent,
-    (span) => {
-      try {
-        const policy = policyEvidence(snapshot);
-        if (snapshot.pipeline_version !== pipelineVersion)
-          return technicalError("PIPELINE_UNAVAILABLE", policy);
-        const signals = {
-          "features.ordersLastHour": Number(snapshot.orders_last_hour),
-          "features.deviceScore": syntheticDeviceScore(
-            snapshot.payload.context?.deviceRef,
-          ),
-        };
-        const evaluation = evaluate(
-          parsePolicy(snapshot.policy_definition),
-          signals,
-        );
-        const evidence = { ...policy, signals, ...evaluation };
-        const { decision } = evaluation;
-        const outcome: Outcome = decision
-          ? {
-              status: decision === "REVIEW" ? "AWAITING_REVIEW" : "COMPLETED",
-              decision,
-              score: evaluation.score,
-              explanation: evidence,
-              reason_codes: [
-                decision === "REVIEW"
-                  ? "MANUAL_REVIEW"
-                  : decision === "DECLINE"
-                    ? "RISK_DECLINED"
-                    : "RISK_APPROVED",
-              ],
-            }
-          : technicalError("REQUIRED_SIGNAL_MISSING", evidence);
-        span.setAttribute("assessment.status", outcome.status);
-        return outcome;
-      } finally {
-        span.end();
-      }
-    },
-  );
 }
 
 export async function remainingBudget(

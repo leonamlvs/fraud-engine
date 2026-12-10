@@ -17,14 +17,16 @@ import {
   processInbox,
 } from "../persistence/transactional-messaging";
 import {
-  evaluateSnapshot,
   loadSnapshot,
   persistExecution,
+  policyEvidence,
   remainingBudget,
   technicalError,
   type Outcome,
   type Snapshot,
 } from "./store";
+import { evaluateSnapshot, type Evaluation } from "./evaluation";
+import type { ProviderAttempt, ProviderContext } from "./providers";
 
 export const assessmentConsumer = "fe.assessment.worker.v1";
 export type AssessmentCommand = {
@@ -84,6 +86,11 @@ function executionWithDeadline(trx: Knex.Transaction) {
     .skipLocked();
 }
 
+type ReservedAssessment = {
+  command: AssessmentCommand;
+  correlationId: string;
+};
+
 export function createDispatch(db: Knex) {
   async function recoverOne(scope: IntegrationScope) {
     return withIntegrationTransaction(db, scope, async (trx, identity) => {
@@ -124,7 +131,9 @@ export function createDispatch(db: Knex) {
     });
   }
 
-  async function reserve(scope: IntegrationScope) {
+  async function reserve(
+    scope: IntegrationScope,
+  ): Promise<ReservedAssessment | undefined> {
     return withIntegrationTransaction(db, scope, async (trx, identity) => {
       const next = await executionWithDeadline(trx)
         .where("execution.state", "RECEIVED")
@@ -135,7 +144,7 @@ export function createDispatch(db: Knex) {
           [assessmentLimits.persistenceMs],
         )
         .first<Execution>("execution.*");
-      if (!next) return false;
+      if (!next) return;
       const load = trx("public.assessment_tenant_load").where(
         "tenant_id",
         identity.tenant_id,
@@ -145,14 +154,14 @@ export function createDispatch(db: Knex) {
         .forUpdate()
         .first<{ running: number }>("running");
       if (!tenant || tenant.running >= assessmentLimits.runningPerTenant)
-        return false;
+        return;
       const slot = await trx("public.assessment_worker_slot")
         .whereNull("fence")
         .orderBy("position")
         .forUpdate()
         .skipLocked()
         .first<{ position: number }>("position");
-      if (!slot) return false;
+      if (!slot) return;
       const snapshot = await loadSnapshot(trx, next.assessment_id);
       const intake = await trx("public.outbox")
         .where({
@@ -193,22 +202,24 @@ export function createDispatch(db: Knex) {
         payload: command,
         destinations: [executeDestination],
       });
-      return true;
+      return { command, correlationId: snapshot.request_id };
     });
   }
 
   let lastTenant: string | undefined;
   const lastIntegration = new Map<string, string>();
   return {
-    async tick(reserveJobs = true) {
-      await db.transaction(async (trx) => {
+    reserve,
+    recoverOne,
+    tick(reserveJobs = true) {
+      return db.transaction(async (trx) => {
         // The outer transaction holds only the scheduler singleton lock.
         const {
           rows: [lock],
         } = await trx.raw<{ rows: [{ obtained: boolean }] }>(
           "SELECT pg_try_advisory_xact_lock(hashtextextended('assessment-dispatch-v1', 0)) AS obtained",
         );
-        if (!lock.obtained) return;
+        if (!lock.obtained) return [];
         const scopes = await pendingScopes(trx);
         for (const scope of scopes) {
           for (
@@ -219,7 +230,7 @@ export function createDispatch(db: Knex) {
             if (!(await recoverOne(scope))) break;
           }
         }
-        if (!reserveJobs) return;
+        if (!reserveJobs) return [];
         const tenants = new Map<string, IntegrationScope[]>();
         for (const scope of scopes) {
           const current = tenants.get(scope.tenantId) ?? [];
@@ -229,19 +240,23 @@ export function createDispatch(db: Knex) {
         for (const previous of lastIntegration.keys()) {
           if (!tenants.has(previous)) lastIntegration.delete(previous);
         }
+        const queued: ReservedAssessment[] = [];
         for (const tenant of rotate([...tenants.keys()], lastTenant)) {
           for (const scope of rotate(
             tenants.get(tenant) ?? [],
             lastIntegration.get(tenant),
             (item) => item.integrationId,
           )) {
-            if (await reserve(scope)) {
+            const reserved = await reserve(scope);
+            if (reserved) {
+              queued.push(reserved);
               lastTenant = tenant;
               lastIntegration.set(tenant, scope.integrationId);
               break;
             }
           }
         }
+        return queued;
       });
     },
   };
@@ -256,17 +271,25 @@ function rotate<T>(items: T[], last?: string, key = (item: T) => String(item)) {
 
 type Evaluator = (
   snapshot: Snapshot,
-  signal: AbortSignal,
-) => Outcome | Promise<Outcome>;
+  context: ProviderContext,
+) => Evaluation | Promise<Evaluation>;
 
 async function evaluateWithin(
   evaluator: Evaluator,
   snapshot: Snapshot,
   budget: number,
+  attempt: number,
+  canStart: ProviderContext["canStart"],
 ) {
   const signal = AbortSignal.timeout(budget);
-  return Promise.race([
-    Promise.resolve().then(() => evaluator(snapshot, signal)),
+  const context = {
+    signal,
+    expiresAt: performance.now() + budget,
+    attempt,
+    canStart,
+  };
+  const result = await Promise.race([
+    Promise.resolve().then(() => evaluator(snapshot, context)),
     new Promise<never>((_, reject) => {
       signal.addEventListener(
         "abort",
@@ -275,6 +298,9 @@ async function evaluateWithin(
       );
     }),
   ]);
+  if (performance.now() >= context.expiresAt)
+    throw new RetryableAssessmentError();
+  return result;
 }
 
 export function createAssessmentHandler(
@@ -326,20 +352,49 @@ export function createAssessmentHandler(
       );
       if (budget <= 0) return;
       await executionQuery(trx, job.assessmentId).update({ state: "RUNNING" });
-      return { budget, snapshot };
+      return { budget, snapshot, attempt: row.attempts };
     });
     if (!started) return;
 
     let outcome: Outcome;
     let delay: number | undefined;
+    let providers: ProviderAttempt[] = [];
+    // The check commits before any adapter runs. The final write checks the same fence again.
+    const canStart = () =>
+      withIntegrationTransaction(db, scope, async (trx) => {
+        const current = await executionQuery(trx, job.assessmentId)
+          .where({ state: "RUNNING", fence: job.messageId })
+          .whereRaw("lease_until > clock_timestamp()")
+          .whereExists(
+            trx("public.assessment_snapshot")
+              .select(trx.raw("1"))
+              .where("assessment_id", job.assessmentId)
+              .whereRaw(
+                "deadline_at > clock_timestamp() + ? * interval '1 millisecond'",
+                [assessmentLimits.persistenceMs],
+              ),
+          )
+          .first("assessment_id");
+        return !!current;
+      });
     try {
       const budget = Math.floor(started.budget - (performance.now() - start));
       if (budget <= 0) throw new RetryableAssessmentError();
-      outcome = await evaluateWithin(evaluator, started.snapshot, budget);
+      const evaluated = await evaluateWithin(
+        evaluator,
+        started.snapshot,
+        budget,
+        started.attempt,
+        canStart,
+      );
+      outcome = evaluated.outcome;
+      providers = evaluated.providers;
+      delay = evaluated.retryAfterMs;
     } catch (error) {
       if (error instanceof RetryableAssessmentError) delay = error.retryAfterMs;
       outcome = technicalError(
         delay === undefined ? "EVALUATION_FAILED" : "ATTEMPTS_EXHAUSTED",
+        policyEvidence(started.snapshot),
       );
     }
 
@@ -380,6 +435,21 @@ export function createAssessmentHandler(
             confirmed_at: trx.fn.now(),
             relay_token: null,
           });
+        if (providers.length) {
+          await trx("public.assessment_provider_attempt").insert(
+            providers.map((provider) => ({
+              ...identity,
+              assessment_id: job.assessmentId,
+              attempt: row.attempts,
+              provider: provider.provider,
+              provider_version: provider.version,
+              status: provider.status,
+              score: provider.value,
+              elapsed_ms: provider.elapsedMs,
+              retry_after_ms: provider.retryAfterMs,
+            })),
+          );
+        }
         if (delay !== undefined) {
           const backoff = retryDelay(row.attempts, delay);
           const remaining = await remainingBudget(trx, job.assessmentId);

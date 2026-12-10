@@ -3,9 +3,11 @@ import { isIdentifier, isRecord } from "./input";
 const signalNames = [
   "features.ordersLastHour",
   "features.deviceScore",
+  "features.bureauScore",
+  "features.riskScore",
 ] as const;
 type Signal = (typeof signalNames)[number];
-type Signals = Readonly<Record<Signal, number | null>>;
+type Signals = Readonly<Partial<Record<Signal, number | null>>>;
 type Truth = boolean | null;
 const actions = ["APPROVE", "REVIEW", "DECLINE"] as const;
 type Action = (typeof actions)[number];
@@ -63,7 +65,9 @@ function predicate(
       integer(
         value.value,
         0,
-        value.field === "features.deviceScore" ? 100 : Number.MAX_SAFE_INTEGER,
+        value.field === "features.ordersLastHour"
+          ? Number.MAX_SAFE_INTEGER
+          : 100,
       )
     );
   }
@@ -137,7 +141,7 @@ function matches(condition: Predicate, signals: Signals): Truth {
   switch (condition.op) {
     case "gte": {
       const signal = signals[condition.field];
-      return signal === null ? null : signal >= condition.value;
+      return signal == null ? null : signal >= condition.value;
     }
     case "not": {
       const result = matches(condition.arg, signals);
@@ -164,7 +168,7 @@ function matches(condition: Predicate, signals: Signals): Truth {
 
 export function evaluate(policy: Policy, signals: Signals) {
   const missing = policy.requiredSignals.filter(
-    (name) => signals[name] === null,
+    (name) => signals[name] == null,
   );
   if (missing.length)
     return { decision: null, score: null, reasons: [], missing };

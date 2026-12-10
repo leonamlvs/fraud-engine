@@ -12,10 +12,8 @@ import {
   RetryableAssessmentError,
 } from "../src/assessments/dispatch";
 import { demoTenants, initialPolicy } from "../src/assessments/policy-v1";
-import {
-  createAssessmentStore,
-  evaluateSnapshot,
-} from "../src/assessments/store";
+import { createAssessmentStore } from "../src/assessments/store";
+import { evaluateSnapshot } from "../src/assessments/evaluation";
 import { createAssessmentOutbox } from "../src/messaging/assessment-outbox";
 import {
   assessmentDlq,
@@ -188,6 +186,9 @@ test("relay confirms, then a process crash after the database commit redelivers 
     await admin("assessment_worker_slot").whereNotNull("fence"),
   ).toHaveLength(0);
   await expectCounts(id, 1);
+  expect(
+    await admin("assessment_provider_attempt").where("assessment_id", id),
+  ).toHaveLength(3);
 }, 12_000);
 
 test("RabbitMQ dead-letters malformed and cross-tenant commands before applying effects", async () => {
@@ -472,10 +473,10 @@ test("bounded retries respect Retry-After and a late worker cannot change the sc
   const release = new Promise<void>((resolve) => {
     releaseWorker = resolve;
   });
-  const handling = createAssessmentHandler(db, async (snapshot) => {
+  const handling = createAssessmentHandler(db, async (snapshot, context) => {
     signalStart();
     await release;
-    return evaluateSnapshot(snapshot);
+    return evaluateSnapshot(snapshot, context);
   })(late.envelope.payload, late.envelope.correlationId);
   try {
     await started;
@@ -611,6 +612,18 @@ test("the normal relay and separate worker process assessments end to end", asyn
       messageCount: 0,
     });
     await expectCounts(id, 1);
+    expect(
+      await admin("assessment_provider_attempt")
+        .where("assessment_id", id)
+        .orderBy("provider")
+        .select("provider", "status", "attempt"),
+    ).toEqual(
+      ["bureau", "device", "risk"].map((provider) => ({
+        provider,
+        status: "OK",
+        attempt: 1,
+      })),
+    );
   } finally {
     worker.kill("SIGTERM");
     await api.close();
