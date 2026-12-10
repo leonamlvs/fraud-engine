@@ -1,3 +1,5 @@
+import { createOperatorSession } from "./operator-session";
+import { createReviewAuthorization, createReviewDesk } from "./reviews/service";
 import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import knex from "knex";
 import { Pool } from "pg";
@@ -122,6 +124,20 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     pool: { min: 0, max: 8 },
     acquireConnectionTimeout: 3000,
   });
+  const operator = createOperatorSession(
+    env,
+    "fraud-engine-operator",
+    "risk-analyst",
+  );
+  if (operator && !env.ADMIN_REVIEW_GRANTS_FILE)
+    throw new Error("Review grant registry is required");
+  const reviews =
+    operator && env.ADMIN_REVIEW_GRANTS_FILE
+      ? {
+          desk: createReviewDesk(database),
+          authorize: createReviewAuthorization(env.ADMIN_REVIEW_GRANTS_FILE),
+        }
+      : undefined;
   const assessments = createAssessmentStore(database);
   const dispatch = createDispatch(database);
   const outbox = createAssessmentOutbox(database);
@@ -247,6 +263,8 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     authorizeService,
     assessments,
     assessmentAccess,
+    operator,
+    reviews,
     startAssessments() {
       scheduler.start();
       if (relay) relay.start();

@@ -19,6 +19,11 @@ import {
 } from "../persistence/assessment-work";
 import { callbackDestination } from "../messaging/callback";
 import { enqueueAssessmentMessage } from "../persistence/transactional-messaging";
+import {
+  cancelReview,
+  lockAssessmentDecision,
+  openReview,
+} from "../reviews/persistence";
 import { AssessmentProblem } from "./input";
 import { evaluate, parsePolicy } from "./policy";
 import { pipelineVersion, syntheticDeviceScore } from "./policy-v1";
@@ -33,7 +38,7 @@ type Correlation = {
   demoSessionId: string | null;
   demoGenerationId: number | null;
 };
-type Acceptance = {
+export type Acceptance = {
   assessment_id: string;
   request_id: string;
   external_order_id: string;
@@ -50,7 +55,7 @@ export type Outcome = {
   explanation: Record<string, unknown>;
 };
 
-function correlation(row: Acceptance): Correlation {
+export function correlation(row: Acceptance): Correlation {
   const generation = Number(row.generation);
   return {
     assessmentId: row.assessment_id,
@@ -69,7 +74,7 @@ function traceHeader() {
   return headers.traceparent;
 }
 
-async function publishResult(
+export async function publishResult(
   trx: Knex.Transaction,
   scope: IntegrationScopeColumns,
   details: Correlation,
@@ -99,6 +104,14 @@ async function publishResult(
           .update(result)
           .returning<{ decided_at: Date }[]>("decided_at");
   if (!saved) throw new Error("Decision persistence failed");
+  if (outcome.status === "AWAITING_REVIEW" && outcome.score !== null)
+    await openReview(
+      trx,
+      scope,
+      details.assessmentId,
+      outcome.score,
+      outcome.explanation,
+    );
   const eventId = randomUUID();
   await enqueueAssessmentMessage(trx, scope, {
     messageId: eventId,
@@ -226,15 +239,7 @@ export function createAssessmentStore(db: Knex) {
               .first("assessment_id")
           )
             return;
-          await trx.raw(
-            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
-            [
-              JSON.stringify([
-                "assessment-processing",
-                acceptance.assessmentId,
-              ]),
-            ],
-          );
+          await lockAssessmentDecision(trx, acceptance.assessmentId);
           if (
             await trx("public.assessment_result")
               .where(key)
@@ -310,9 +315,7 @@ export function createAssessmentStore(db: Knex) {
           .where(key)
           .first();
         if (!acceptance) return false;
-        await trx.raw("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [
-          JSON.stringify(["assessment-processing", id]),
-        ]);
+        await lockAssessmentDecision(trx, id);
         const work = await executionQuery(trx, id).forUpdate().first();
         const current = await trx("public.assessment_result")
           .where(key)
@@ -336,6 +339,8 @@ export function createAssessmentStore(db: Knex) {
           undefined,
           (current?.decision_version ?? 0) + 1,
         );
+        if (current?.status === "AWAITING_REVIEW")
+          await cancelReview(trx, identity, id);
         if (work && work.state !== "FINISHED")
           await settleExecution(trx, identity.tenant_id, work);
         return true;

@@ -7,6 +7,9 @@ compose=(docker compose --env-file /dev/null -p "$project" --profile identity)
 
 export KEYCLOAK_DB_PASSWORD="$(openssl rand -hex 24)"
 export KEYCLOAK_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+export KEYCLOAK_OPERATOR_CLIENT_SECRET="$(openssl rand -hex 24)"
+export KEYCLOAK_OPERATOR_PASSWORD="$(openssl rand -hex 24)"
+export KEYCLOAK_SECOND_OPERATOR_PASSWORD="$(openssl rand -hex 24)"
 export KEYCLOAK_WEB_CLIENT_SECRET="$(openssl rand -hex 24)"
 export KEYCLOAK_API_CLIENT_SECRET="$(openssl rand -hex 24)"
 export KEYCLOAK_SERVICE_A_SECRET="$(openssl rand -hex 24)"

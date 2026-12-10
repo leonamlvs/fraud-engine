@@ -176,6 +176,8 @@ afterAll(async () => {
         for (const table of [
           "outbox_delivery",
           "outbox",
+          "review_action",
+          "review_case",
           "assessment_result",
           "assessment_snapshot",
           "velocity_occurrence",
@@ -638,7 +640,17 @@ test("authorized cancellation before and after review publishes a monotonic tech
         decisionVersion: 1,
       }),
     );
+  const cases = admin("review_case").where({ assessment_id: reviewed });
+  const opened = await cases.clone().first();
+  expect(opened).toMatchObject({ state: "OPEN", queue: "default", fence: "0" });
+  expect(opened.sla_at.getTime() - opened.opened_at.getTime()).toBe(
+    15 * 60_000,
+  );
   await cancel(reviewed).expect(204);
+  expect(await cases.first()).toMatchObject({ state: "CANCELLED", fence: "1" });
+  expect(
+    await admin("review_action").where({ assessment_id: reviewed }),
+  ).toMatchObject([{ action: "CANCELLED", actor_subject: null, fence: "1" }]);
   await get(reviewed, tokens.b)
     .expect(200)
     .expect(({ body }) =>
