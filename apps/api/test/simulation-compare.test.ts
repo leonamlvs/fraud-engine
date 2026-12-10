@@ -57,6 +57,53 @@ test("both policies receive the same signals in sequence with no ground truth", 
   }
 });
 
+test("binary metrics use labeled approvals and declines and report coverage separately", () => {
+  const { a, b } = compareSyntheticPolicies(initialPolicy, providerPolicy, {
+    size: 1000,
+  });
+  expect(a.confusionMatrix).toEqual({ tp: 92, fp: 133, tn: 356, fn: 30 });
+  expect(b.confusionMatrix).toEqual({ tp: 175, fp: 310, tn: 302, fn: 20 });
+  expect(a.metrics).toEqual({
+    falsePositiveRate: { denominator: 489, value: 133 / 489 },
+    falseNegativeRate: { denominator: 122, value: 30 / 122 },
+    precision: { denominator: 225, value: 92 / 225 },
+    recall: { denominator: 122, value: 92 / 122 },
+    reviewRate: { denominator: 1000, value: 0.389 },
+    binaryCoverage: { denominator: 1000, value: 0.611 },
+  });
+});
+
+test("metrics without a denominator are null while valid zeros stay numeric", () => {
+  const reviewRule = {
+    id: "always-review",
+    when: { op: "gte", field: "features.ordersLastHour", value: 0 },
+    score: 0,
+    action: "REVIEW",
+    reason: "SYNTHETIC_REVIEW",
+  };
+  const reviewPolicy = { ...initialPolicy.definition, rules: [reviewRule] };
+  const declinePolicy = {
+    ...reviewPolicy,
+    rules: [{ ...reviewRule, action: "DECLINE" }],
+  };
+  const { a, b } = compareSyntheticPolicies(
+    { version: "review", definition: reviewPolicy },
+    { version: "decline", definition: declinePolicy },
+    { size: 1 },
+  );
+  expect(a.confusionMatrix).toEqual({ tp: 0, fp: 0, tn: 0, fn: 0 });
+  expect(a.metrics).toEqual({
+    falsePositiveRate: { denominator: 0, value: null },
+    falseNegativeRate: { denominator: 0, value: null },
+    precision: { denominator: 0, value: null },
+    recall: { denominator: 0, value: null },
+    reviewRate: { denominator: 1, value: 1 },
+    binaryCoverage: { denominator: 1, value: 0 },
+  });
+  expect(b.metrics.precision).toEqual({ denominator: 1, value: 0 });
+  expect(b.metrics.recall).toEqual({ denominator: 0, value: null });
+});
+
 test("an invalid revision is rejected before either policy is evaluated", () => {
   const evaluate = vi.spyOn(policy, "evaluate");
   try {
