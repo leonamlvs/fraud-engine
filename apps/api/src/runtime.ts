@@ -5,6 +5,7 @@ import {
   createPolicyGovernance,
   policyRoles,
 } from "./governance/service";
+import { createSimulations } from "./simulations/service";
 import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import knex from "knex";
 import { Pool } from "pg";
@@ -288,6 +289,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     operator,
     reviews,
     governance,
+    simulations: governance ? createSimulations(database) : undefined,
     startAssessments() {
       scheduler.start();
       if (relay) relay.start();

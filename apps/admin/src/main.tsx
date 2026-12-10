@@ -17,6 +17,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { currency, dateTime, Panel, request, type Language } from "./panel";
 import { Policies } from "./policies";
+import { Simulations } from "./simulations";
 import "./styles.css";
 
 type Case = {
@@ -424,7 +425,7 @@ if (root)
             label: lang === "pt" ? "Mesa de revisão" : "Review desk",
             children: <Desk lang={lang} />,
           });
-        if (roles.some((role) => role.startsWith("policy-")))
+        if (roles.some((role) => role.startsWith("policy-"))) {
           views.push({
             key: "policies",
             label:
@@ -433,6 +434,12 @@ if (root)
               <Policies lang={lang} author={roles.includes("policy-author")} />
             ),
           });
+          views.push({
+            key: "simulations",
+            label: lang === "pt" ? "Simulação A/B" : "A/B simulation",
+            children: <Simulations lang={lang} />,
+          });
+        }
         return views.length === 1 ? (
           views[0]?.children
         ) : (
