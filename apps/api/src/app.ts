@@ -13,6 +13,7 @@ import {
   Param,
   Post,
   Query,
+  Req,
   Res,
   ServiceUnavailableException,
   type INestApplication,
@@ -21,7 +22,7 @@ import {
 import { BaseExceptionFilter, NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import type { Tracer } from "@opentelemetry/api";
-import type { Request, Response } from "express";
+import type { Request, Response, NextFunction } from "express";
 import type { Logger } from "pino";
 import { serviceContext, type AuthorizeService } from "./service-auth";
 import { requestTelemetry } from "./telemetry";
@@ -34,6 +35,12 @@ import {
   parseVersion,
   uuid,
 } from "./assessments/input";
+import type { OperatorSession } from "./operator-session";
+import type {
+  createReviewAuthorization,
+  ReviewCommand,
+  ReviewDesk,
+} from "./reviews/service";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
 
@@ -48,6 +55,11 @@ export interface AppDependencies {
     cancel?: AuthorizeService;
   };
   assessments?: AssessmentStore;
+  operator?: OperatorSession;
+  reviews?: {
+    desk: ReviewDesk;
+    authorize: ReturnType<typeof createReviewAuthorization>;
+  };
 }
 
 const APP_DEPENDENCIES = Symbol("APP_DEPENDENCIES");
@@ -212,12 +224,119 @@ class AssessmentCancellationController {
   }
 }
 
+@Controller("v1/admin/review-cases")
+class ReviewCasesController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  private async authorized(request: Request, write = false) {
+    const { operator, reviews } = this.dependencies;
+    if (!operator || !reviews)
+      throw new AssessmentProblem(404, "REVIEW_NOT_FOUND");
+    if (write && !operator.sameOrigin(request))
+      throw new AssessmentProblem(403, "REVIEW_FORBIDDEN");
+    const result = await operator.authorize(request);
+    if ("status" in result) {
+      const codes = {
+        401: "OPERATOR_LOGIN_REQUIRED",
+        403: "REVIEW_FORBIDDEN",
+        503: "REVIEW_UNAVAILABLE",
+      };
+      throw new AssessmentProblem(result.status, codes[result.status]);
+    }
+    return {
+      desk: reviews.desk,
+      analyst: await reviews.authorize(result.subject),
+    };
+  }
+
+  @Get()
+  async list(
+    @Req() req: Request,
+    @Query("state") state: unknown,
+    @Query("page") page: unknown,
+  ) {
+    const { desk, analyst } = await this.authorized(req);
+    const filter = state ?? "ACTIVE";
+    if (
+      filter !== "OPEN" &&
+      filter !== "CLAIMED" &&
+      filter !== "RESOLVED" &&
+      filter !== "CANCELLED" &&
+      filter !== "ACTIVE" &&
+      filter !== "ALL"
+    )
+      throw invalid();
+    if (
+      page !== undefined &&
+      (typeof page !== "string" || !/^(?:[1-9]\d?|100)$/.test(page))
+    )
+      throw invalid();
+    return desk.list(analyst, filter, page === undefined ? 1 : Number(page));
+  }
+
+  @Get(":id")
+  async detail(@Req() req: Request, @Param("id") id: string) {
+    const { desk, analyst } = await this.authorized(req);
+    if (!uuid.test(id)) throw invalid();
+    return desk.detail(analyst, id.toLowerCase());
+  }
+
+  @Post(":id/actions")
+  @HttpCode(200)
+  async change(
+    @Req() req: Request,
+    @Param("id") id: string,
+    @Body() body: unknown,
+  ) {
+    const { desk, analyst } = await this.authorized(req, true);
+    if (!uuid.test(id) || !isRecord(body)) throw invalid();
+    const action = body.action;
+    let command: ReviewCommand;
+    if (action === "claim" && Object.keys(body).length === 1) {
+      command = { action };
+    } else {
+      const fence = body.fence;
+      if (
+        typeof fence !== "number" ||
+        !Number.isSafeInteger(fence) ||
+        fence < 1
+      )
+        throw invalid();
+      if (
+        (action === "renew" || action === "release") &&
+        Object.keys(body).length === 2
+      )
+        command = { action, fence };
+      else if (
+        action === "resolve" &&
+        Object.keys(body).length === 4 &&
+        (body.decision === "APPROVE" || body.decision === "DECLINE") &&
+        typeof body.justification === "string" &&
+        body.justification.trim().length > 0 &&
+        body.justification.trim().length <= 500 &&
+        !body.justification.includes("\u0000")
+      )
+        command = {
+          action,
+          fence,
+          decision: body.decision,
+          justification: body.justification.trim(),
+        };
+      else throw invalid();
+    }
+    return desk.change(analyst, id.toLowerCase(), command);
+  }
+}
+
 @Module({
   controllers: [
     HealthController,
     ServiceContextController,
     AssessmentsController,
     AssessmentCancellationController,
+    ReviewCasesController,
   ],
 })
 class HealthModule {}
@@ -233,13 +352,25 @@ export async function createApp(
     { logger: false, abortOnError: false },
   );
   app.use(requestTelemetry(dependencies.tracer, dependencies.logger));
+  if (dependencies.operator) app.use("/admin", dependencies.operator.router);
+  app.use(
+    "/v1/admin",
+    (_request: Request, response: Response, next: NextFunction) => {
+      response.set("Cache-Control", "no-store");
+      next();
+    },
+  );
   app.useBodyParser("json", { limit: "16kb", inflate: false });
   const base = new BaseExceptionFilter(app.getHttpAdapter());
   app.useGlobalFilters({
     catch(error: unknown, host: ArgumentsHost) {
       const http = host.switchToHttp();
       const request = http.getRequest<Request>();
-      if (!/^\/(?:v1|internal)\/assessments(?:\/|$)/i.test(request.path))
+      if (
+        !/^\/(?:v1\/admin\/review-cases|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
+          request.path,
+        )
+      )
         return base.catch(error, host);
       const response = http.getResponse<Response>();
       let problem = error;
@@ -254,11 +385,11 @@ export async function createApp(
           problem = new AssessmentProblem(404, "ASSESSMENT_NOT_FOUND");
       }
       if (!(problem instanceof AssessmentProblem)) {
-        dependencies.logger.warn(
-          { code: "ASSESSMENT_UNAVAILABLE" },
-          "Assessment operation failed",
-        );
-        problem = new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
+        const code = request.path.startsWith("/v1/admin/")
+          ? "REVIEW_UNAVAILABLE"
+          : "ASSESSMENT_UNAVAILABLE";
+        dependencies.logger.warn({ code }, "Assessment operation failed");
+        problem = new AssessmentProblem(503, code);
       }
       const { status, code } = problem as AssessmentProblem;
       response.set("Cache-Control", "no-store");
