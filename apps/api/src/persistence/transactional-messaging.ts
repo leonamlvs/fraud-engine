@@ -14,6 +14,7 @@ type AssessmentMessage = Readonly<{
   correlationId: string;
   causationId?: string;
   traceparent?: string;
+  streamId?: string;
   payload: Readonly<Record<string, unknown>>;
   destinations: readonly [string, ...string[]];
 }>;
@@ -33,6 +34,7 @@ export async function enqueueAssessmentMessage(
     assessment_id: message.assessmentId,
     type: message.type,
     schema_version: message.schemaVersion,
+    ...(message.streamId ? { stream_id: message.streamId } : {}),
     aggregate_version: message.aggregateVersion,
     correlation_id: message.correlationId,
     causation_id: message.causationId ?? null,

@@ -55,3 +55,5 @@ jobs:
         run: bash scripts/check-local-identity.sh
       - name: Test assessment dispatch with PostgreSQL and RabbitMQ
         run: bash scripts/check-local-worker.sh
+      - name: Test ordered Kafka events with PostgreSQL
+        run: bash scripts/check-local-kafka.sh

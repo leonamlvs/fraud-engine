@@ -138,6 +138,27 @@ export async function publishResult(
       occurredAt: saved.decided_at.toISOString(),
     },
   });
+  await enqueueAssessmentMessage(trx, scope, {
+    messageId: randomUUID(),
+    assessmentId: details.assessmentId,
+    type:
+      outcome.status === "AWAITING_REVIEW"
+        ? "risk.review_requested"
+        : "risk.decided",
+    schemaVersion: 1,
+    streamId: "fe.assessments",
+    aggregateVersion: decisionVersion + 1,
+    correlationId: details.requestId,
+    causationId: eventId,
+    traceparent,
+    destinations: ["fe.assessments.v1"],
+    payload: {
+      assessmentId: details.assessmentId,
+      status: outcome.status,
+      decision: outcome.decision,
+      decisionVersion,
+    },
+  });
 }
 
 export function technicalError(
@@ -232,11 +253,12 @@ export function createAssessmentStore(
             assessmentId: assessment_id,
             type: "assessment.received",
             schemaVersion: 1,
+            streamId: "fe.assessments",
             aggregateVersion: 1,
             correlationId: payload.requestId,
             traceparent,
             payload: details(assessment_id),
-            destinations: [auditDestination],
+            destinations: [auditDestination, "fe.assessments.v1"],
           });
         },
         async (trx, acceptance, identity) => {
