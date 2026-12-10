@@ -547,7 +547,7 @@ test("the simulator compares immutable policies in the browser, enforces tenant 
     bVersion: "synthetic-policy-v1",
     size: 1000,
     seed: 42,
-    thresholds: { review: 29, decline: 70 },
+    thresholds: { review: 29, decline: 30 },
   };
   expect((await buyer.request.get(simulationApi)).status()).toBe(403);
   expect((await post(buyer, simulation)).status()).toBe(403);
@@ -605,6 +605,9 @@ test("the simulator compares immutable policies in the browser, enforces tenant 
   await browserExpect(
     author.getByRole("slider", { name: "Limite de revisão de B" }),
   ).toHaveAttribute("aria-valuenow", "29");
+  const decline = author.getByRole("slider", { name: "Limite de recusa de B" });
+  await decline.press("Home");
+  await browserExpect(decline).toHaveAttribute("aria-valuenow", "30");
   const responsePromise = author.waitForResponse(
     (response) =>
       response.url() === simulationApi &&
@@ -617,9 +620,15 @@ test("the simulator compares immutable policies in the browser, enforces tenant 
   const first = await response.json();
   expect(first.kind).toBe("SYNTHETIC_SIMULATION");
   expect(first.result.b.thresholds).toEqual(simulation.thresholds);
+  expect(first.result.a.confusionMatrix).toEqual({
+    tp: 175,
+    fp: 310,
+    tn: 302,
+    fn: 20,
+  });
   expect(first.result.b.confusionMatrix).toEqual({
-    tp: 92,
-    fp: 133,
+    tp: 196,
+    fp: 418,
     tn: 356,
     fn: 30,
   });
