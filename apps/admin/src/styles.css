@@ -68,3 +68,11 @@ main > .ant-alert {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.json-editor {
+  font-family: ui-monospace, monospace;
+}
+
+.policy-actions {
+  margin-block: 16px;
+}

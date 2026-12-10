@@ -10,11 +10,13 @@ import {
   Spin,
   Table,
   Tag,
+  Tabs,
   Typography,
 } from "antd";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { currency, dateTime, Panel, request, type Language } from "./panel";
+import { Policies } from "./policies";
 import "./styles.css";
 
 type Case = {
@@ -55,7 +57,7 @@ type Action =
       justification: string;
     };
 
-const title = { pt: "Mesa de revisão", en: "Review desk" };
+const title = { pt: "Fraud Engine", en: "Fraud Engine" };
 const endpoint = "/v1/admin/review-cases";
 const labels = {
   ACTIVE: ["Em fila", "In queue"],
@@ -413,5 +415,29 @@ function Review({
 const root = document.getElementById("root");
 if (root)
   createRoot(root).render(
-    <Panel title={title}>{(lang) => <Desk lang={lang} />}</Panel>,
+    <Panel title={title}>
+      {(lang, roles) => {
+        const views = [];
+        if (roles.includes("risk-analyst"))
+          views.push({
+            key: "review",
+            label: lang === "pt" ? "Mesa de revisão" : "Review desk",
+            children: <Desk lang={lang} />,
+          });
+        if (roles.some((role) => role.startsWith("policy-")))
+          views.push({
+            key: "policies",
+            label:
+              lang === "pt" ? "Governança de políticas" : "Policy governance",
+            children: (
+              <Policies lang={lang} author={roles.includes("policy-author")} />
+            ),
+          });
+        return views.length === 1 ? (
+          views[0]?.children
+        ) : (
+          <Tabs items={views} destroyOnHidden />
+        );
+      }}
+    </Panel>,
   );

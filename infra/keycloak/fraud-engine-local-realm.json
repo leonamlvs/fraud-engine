@@ -267,13 +267,67 @@
           "temporary": false
         }
       ]
+    },
+    {
+      "id": "61065d72-975d-4288-9087-f4291a350b3e",
+      "username": "synthetic-policy-author",
+      "enabled": true,
+      "email": "synthetic-policy-author@example.invalid",
+      "emailVerified": true,
+      "firstName": "Synthetic",
+      "lastName": "Operator",
+      "realmRoles": ["policy-author", "policy-approver"],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_POLICY_AUTHOR_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "db6b7b6b-977d-464c-939a-8ef308fa4250",
+      "username": "synthetic-policy-approver",
+      "enabled": true,
+      "email": "synthetic-policy-approver@example.invalid",
+      "emailVerified": true,
+      "firstName": "Synthetic",
+      "lastName": "Operator",
+      "realmRoles": ["policy-approver"],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_POLICY_APPROVER_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "6a150ade-0a88-4dd8-afa1-77808c27a26a",
+      "username": "synthetic-policy-publisher",
+      "enabled": true,
+      "email": "synthetic-policy-publisher@example.invalid",
+      "emailVerified": true,
+      "firstName": "Synthetic",
+      "lastName": "Operator",
+      "realmRoles": ["policy-publisher"],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_POLICY_PUBLISHER_PASSWORD}",
+          "temporary": false
+        }
+      ]
     }
   ],
   "roles": {
     "realm": [
       {
         "name": "risk-analyst"
-      }
+      },
+      { "name": "policy-author" },
+      { "name": "policy-approver" },
+      { "name": "policy-publisher" }
     ]
   }
 }

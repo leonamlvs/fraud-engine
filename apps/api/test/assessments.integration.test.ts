@@ -803,64 +803,34 @@ test("velocity namespaces isolate each tenant, integration, subject, session and
   expect(await add(scopeA)).toBe("3");
 });
 
-test("accepted work keeps its original policy revision and an expired assessment publishes an error", async () => {
-  const accepted = await post(payload()).expect(202);
+test("published policy definitions stay immutable and expired work reports its pinned version", async () => {
   const expired = await post(payload()).expect(202);
+  await expect(
+    admin("assessment_policy_revision")
+      .where({ tenant_id: demoTenants.a, version: providerPolicy.version })
+      .update({
+        definition: {
+          ...providerPolicy.definition,
+          thresholds: { review: 20, decline: 80 },
+        },
+      }),
+  ).rejects.toMatchObject({ code: "23514" });
   await admin("assessment_snapshot")
     .where("assessment_id", expired.body.assessmentId)
     .update({ deadline_at: admin.fn.now() });
-  const version = "reject-" + randomUUID();
-  const definition = {
-    ...providerPolicy.definition,
-    rules: [
-      {
-        id: "deny",
-        when: { op: "gte", field: "features.deviceScore", value: 0 },
-        score: 80,
-        action: "DECLINE",
-        reason: "NEW_POLICY",
-      },
-    ],
-  };
-  await admin("assessment_policy_revision").insert({
-    tenant_id: demoTenants.a,
-    version,
-    definition,
+  await processPending();
+  await get(expired.body.assessmentId)
+    .expect(200)
+    .expect(({ body }) =>
+      expect(body).toMatchObject({ status: "ERROR", decision: null }),
+    );
+  const persisted = await admin("assessment_result")
+    .where("assessment_id", expired.body.assessmentId)
+    .first();
+  expect(persisted.explanation).toMatchObject({
+    error: "DEADLINE_EXCEEDED",
+    policyVersion: providerPolicy.version,
   });
-  try {
-    await admin("assessment_policy_active")
-      .where("tenant_id", demoTenants.a)
-      .update({ version });
-    await admin("assessment_policy_revision")
-      .where({ tenant_id: demoTenants.a, version: providerPolicy.version })
-      .update({ definition });
-    await processPending();
-    await get(accepted.body.assessmentId)
-      .expect(200)
-      .expect(({ body }) => expect(body.decision).toBe("APPROVE"));
-    await get(expired.body.assessmentId)
-      .expect(200)
-      .expect(({ body }) =>
-        expect(body).toMatchObject({ status: "ERROR", decision: null }),
-      );
-    const persisted = await admin("assessment_result")
-      .where("assessment_id", expired.body.assessmentId)
-      .first();
-    expect(persisted.explanation).toMatchObject({
-      error: "DEADLINE_EXCEEDED",
-      policyVersion: providerPolicy.version,
-    });
-  } finally {
-    await admin("assessment_policy_revision")
-      .where({ tenant_id: demoTenants.a, version: providerPolicy.version })
-      .update({ definition: providerPolicy.definition });
-    await admin("assessment_policy_active")
-      .where("tenant_id", demoTenants.a)
-      .update({ version: providerPolicy.version });
-    await admin("assessment_policy_revision")
-      .where({ tenant_id: demoTenants.a, version })
-      .delete();
-  }
 });
 
 test("a legacy acceptance keeps its identity and reports missing evidence without inventing velocity", async () => {
