@@ -52,6 +52,8 @@ import { parseFeedback, parseFeedbackWindow } from "./feedback/input";
 import type { FeedbackStore } from "./feedback/store";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
+import { DemoGenerationUnavailable } from "./persistence/demo-session";
+import type { createCoordinatedDemo } from "./demo/coordinated";
 
 export interface AppDependencies {
   checkReadiness: () => Promise<unknown>;
@@ -75,6 +77,7 @@ export interface AppDependencies {
   };
   simulations?: Simulations;
   feedback?: { store: FeedbackStore; authorize?: AuthorizeService };
+  coordinatedDemo?: ReturnType<typeof createCoordinatedDemo>;
 }
 
 const APP_DEPENDENCIES = Symbol("APP_DEPENDENCIES");
@@ -305,6 +308,64 @@ class AssessmentsController {
     if (!isIdentifier(id)) throw invalid();
     const found = uuid.test(id)
       ? await store.read(scope, { id: id.toLowerCase() })
+      : undefined;
+    if (!found) throw new AssessmentProblem(404, "ASSESSMENT_NOT_FOUND");
+    return found;
+  }
+}
+
+@Controller("internal/demo/coordinated/sessions/:sessionId")
+class CoordinatedDemoController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  private demo() {
+    if (!this.dependencies.coordinatedDemo)
+      throw new AssessmentProblem(404, "DEMO_UNAVAILABLE");
+    return this.dependencies.coordinatedDemo;
+  }
+
+  @Post("reset/:phase")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  phase(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("phase") phase: string,
+    @Body() input: unknown,
+  ) {
+    return this.demo().phase(headers, sessionId, phase, input);
+  }
+
+  @Post("generations/:generation/assessments")
+  @HttpCode(202)
+  @Header("Cache-Control", "no-store")
+  async create(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("generation") generation: string,
+    @Body() input: unknown,
+  ) {
+    const demo = this.demo();
+    const scope = await demo.scope(headers, sessionId, generation);
+    const key = headers["idempotency-key"];
+    if (!isIdentifier(key)) throw invalid();
+    return demo.assessments.create(scope, key, parseAssessment(input));
+  }
+
+  @Get("generations/:generation/assessments/:id")
+  @Header("Cache-Control", "no-store")
+  async read(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("generation") generation: string,
+    @Param("id") id: string,
+  ) {
+    const demo = this.demo();
+    const scope = await demo.scope(headers, sessionId, generation);
+    const found = uuid.test(id)
+      ? await demo.assessments.read(scope, { id: id.toLowerCase() })
       : undefined;
     if (!found) throw new AssessmentProblem(404, "ASSESSMENT_NOT_FOUND");
     return found;
@@ -548,6 +609,7 @@ class SimulationsController {
     SimulationsController,
     FeedbackController,
     FeedbackAdminController,
+    CoordinatedDemoController,
   ],
 })
 class HealthModule {}
@@ -581,9 +643,13 @@ export async function createApp(
       const feedbackRoute = /^\/v1\/(?:admin\/)?feedback(?:\/|$)/i.test(
         request.path,
       );
+      const demoRoute = /^\/internal\/demo\/coordinated(?:\/|$)/i.test(
+        request.path,
+      );
       if (
         !simulationRoute &&
         !feedbackRoute &&
+        !demoRoute &&
         !/^\/(?:v1\/admin\/(?:review-cases|policies)|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
           request.path,
         )
@@ -594,6 +660,8 @@ export async function createApp(
       let problem = error;
       if (error instanceof AssessmentIdempotencyConflict) {
         problem = new AssessmentProblem(409, "ASSESSMENT_CONFLICT");
+      } else if (demoRoute && error instanceof DemoGenerationUnavailable) {
+        problem = new AssessmentProblem(409, "DEMO_GENERATION_UNAVAILABLE");
       } else if (error instanceof HttpException) {
         const status = error.getStatus();
         if (status === 413)

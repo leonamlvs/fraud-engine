@@ -30,6 +30,8 @@ import {
 } from "./messaging/rabbitmq";
 import { createCallbackRelay, loadCallbackTargets } from "./messaging/callback";
 import { createTracing } from "./telemetry";
+import { createCoordinatedDemo } from "./demo/coordinated";
+import { DemoGenerationUnavailable } from "./persistence/demo-session";
 
 export const serviceName = "fraud-engine-api";
 
@@ -106,6 +108,26 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     transport === "rabbitmq" ? rabbitEndpoint(env.RABBITMQ_URL) : undefined;
   const callbackTargets = loadCallbackTargets(env);
   const authorizeService = createServiceAuthorizer(env, serviceName);
+  const coordinated = env.LOCAL_DEMO_COORDINATOR === "enabled";
+  const authorizeCoordinator = coordinated
+    ? createServiceAuthorizer(env, serviceName, "demo:coordinate")
+    : undefined;
+  const databaseEndpoint = new URL(config.databaseUrl);
+  if (
+    coordinated &&
+    (!authorizeCoordinator ||
+      env.NODE_ENV === "production" ||
+      transport !== "postgres" ||
+      !["127.0.0.1", "::1"].includes(config.host) ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(
+        databaseEndpoint.hostname,
+      ) ||
+      databaseEndpoint.searchParams.has("host"))
+  ) {
+    throw new Error(
+      "The coordinated demo requires loopback API and database endpoints, PostgreSQL transport and OIDC",
+    );
+  }
   const assessmentAccess = {
     read: createServiceAuthorizer(env, serviceName, "assessments:read"),
     write: createServiceAuthorizer(env, serviceName, "assessments:write"),
@@ -157,7 +179,7 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
         }
       : undefined;
   const store = createAssessmentStore(database, concurrency);
-  const dispatch = createDispatch(database);
+  const dispatch = createDispatch(database, coordinated);
   const execute = createAssessmentHandler(database);
   const assessments = {
     ...store,
@@ -173,11 +195,19 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
   const scheduler = background(
     200,
     async () => {
+      if (coordinated)
+        await database.raw("SELECT public.expire_coordinated_demo_sessions()");
       const queued = await dispatch.tick();
       if (transport === "postgres") {
         await Promise.all(
           queued.map(({ command, correlationId }) =>
-            execute(command, correlationId),
+            execute(command, correlationId).catch((error: unknown) => {
+              if (
+                !command.demo ||
+                !(error instanceof DemoGenerationUnavailable)
+              )
+                throw error;
+            }),
           ),
         );
       }
@@ -286,6 +316,9 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
     tracer: tracing.tracer,
     authorizeService,
     assessments,
+    coordinatedDemo: authorizeCoordinator
+      ? createCoordinatedDemo(database, authorizeCoordinator, store)
+      : undefined,
     assessmentAccess,
     operator,
     reviews,

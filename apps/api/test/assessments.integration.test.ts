@@ -18,6 +18,13 @@ import { createApp } from "../src/app";
 import { demoTenants } from "../src/assessments/policy-v1";
 import { providerPolicy } from "../src/assessments/policy-v2";
 import {
+  createAssessmentHandler,
+  createDispatch,
+} from "../src/assessments/dispatch";
+import { evaluateSnapshot } from "../src/assessments/evaluation";
+import { DemoGenerationUnavailable } from "../src/persistence/demo-session";
+import { withTenantTransaction } from "../src/persistence/tenant-context";
+import {
   acceptAssessment,
   type ValidatedAssessment,
 } from "../src/persistence/assessment-acceptance";
@@ -42,6 +49,11 @@ const feedbackScope = {
   integrationId: "feedback-test-" + randomUUID(),
 };
 const demoSessions = [randomUUID(), randomUUID()];
+const coordinatedScope = {
+  ...scopeA,
+  integrationId: "coordination-test-" + randomUUID(),
+};
+const coordinatedSession = randomUUID();
 const scopeB = {
   tenantId: demoTenants.b,
   integrationId: "assessment-test-b-" + randomUUID(),
@@ -174,6 +186,7 @@ afterAll(async () => {
           scopeAOther.integrationId,
           scopeB.integrationId,
           feedbackScope.integrationId,
+          coordinatedScope.integrationId,
         ];
         const executions = await trx("assessment_execution")
           .whereIn("integration_id", integrations)
@@ -209,8 +222,11 @@ afterAll(async () => {
         ]) {
           await trx(table).whereIn("integration_id", integrations).delete();
         }
+        await trx("demo_coordinated_reset")
+          .where({ session_id: coordinatedSession })
+          .delete();
         await trx("demo_session_local")
-          .whereIn("session_id", demoSessions)
+          .whereIn("session_id", [...demoSessions, coordinatedSession])
           .delete();
       });
     }
@@ -263,6 +279,112 @@ async function processPending(scope: IntegrationScope = scopeA) {
   }
   throw new Error("Assessment test queue did not drain");
 }
+
+test("coordinated prepare fences an in-flight evaluation and releases its capacity once", async () => {
+  const scope = (generation: number) => ({
+    ...coordinatedScope,
+    demo: { sessionId: coordinatedSession, generation },
+  });
+  const expires = new Date(Date.now() + 60_000).toISOString();
+  const owner = "a".repeat(64);
+  const phase = (id: string, generation: number, step: number) =>
+    withTenantTransaction(appDb, scopeA.tenantId, async (trx) => {
+      const {
+        rows: [receipt],
+      } = await trx.raw<{ rows: [{ ack: number }] }>(
+        "SELECT public.coordinate_demo_reset(?, ?, ?, ?, ?, ?, ?) AS ack",
+        [
+          scopeA.tenantId,
+          coordinatedSession,
+          owner,
+          id,
+          generation,
+          expires,
+          step,
+        ],
+      );
+      return receipt.ack;
+    });
+  const bootstrap = randomUUID();
+  expect(await phase(bootstrap, 1, 2)).toBe(404);
+  for (const step of [1, 2, 3])
+    expect(await phase(bootstrap, 1, step)).toBe(200);
+  const load = () =>
+    admin("assessment_tenant_load")
+      .where({ tenant_id: scopeA.tenantId })
+      .first("pending", "running");
+  const previous = (await load()) ?? { pending: 0, running: 0 };
+  const assessment = payload();
+  const accepted = await runtime.assessments.create(
+    scope(1),
+    assessment.requestId,
+    assessment,
+  );
+  const job = await createDispatch(appDb).reserve(scope(1));
+  assert(job);
+  expect(job.command.demo).toEqual(scope(1).demo);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const handler = createAssessmentHandler(appDb, async (snapshot, context) => {
+    entered.resolve();
+    await release.promise;
+    return evaluateSnapshot(snapshot, context);
+  });
+  const finished = handler(job.command, job.correlationId);
+  const rejected = expect(finished).rejects.toBeInstanceOf(
+    DemoGenerationUnavailable,
+  );
+  try {
+    await entered.promise;
+    expect(await load()).toEqual({
+      pending: previous.pending + 1,
+      running: previous.running + 1,
+    });
+    const resetId = randomUUID();
+    expect(await phase(resetId, 2, 1)).toBe(200);
+    expect(await phase(resetId, 2, 1)).toBe(200);
+    expect(await phase(resetId, 2, 3)).toBe(409);
+    await expect(
+      runtime.assessments.read(scope(1), { id: accepted.assessmentId }),
+    ).rejects.toBeInstanceOf(DemoGenerationUnavailable);
+    await expect(
+      runtime.assessments.read(scope(2), { id: accepted.assessmentId }),
+    ).rejects.toBeInstanceOf(DemoGenerationUnavailable);
+    expect(await load()).toEqual(previous);
+    expect(
+      await admin("assessment_worker_slot")
+        .where({ fence: job.command.messageId })
+        .first(),
+    ).toBeUndefined();
+    expect(
+      await admin("outbox_delivery")
+        .where({ message_id: job.command.messageId })
+        .first(),
+    ).toMatchObject({ status: "ABANDONED" });
+    for (const step of [2, 3]) expect(await phase(resetId, 2, step)).toBe(200);
+    const fresh = await runtime.assessments.create(
+      scope(2),
+      assessment.requestId,
+      assessment,
+    );
+    expect(fresh.assessmentId).not.toBe(accepted.assessmentId);
+    release.resolve();
+    await rejected;
+    expect(
+      await admin("assessment_result")
+        .where({ assessment_id: accepted.assessmentId })
+        .first(),
+    ).toBeUndefined();
+    await processPending(scope(2));
+    expect(
+      await runtime.assessments.read(scope(2), { id: fresh.assessmentId }),
+    ).toMatchObject({ decision: "APPROVE", demoGenerationId: 2 });
+    expect(await load()).toEqual(previous);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([finished, rejected]);
+  }
+}, 15_000);
 
 test("late feedback corrects mature rates without altering decisions or crossing RLS scopes", async () => {
   const [a, b] = await Promise.all([

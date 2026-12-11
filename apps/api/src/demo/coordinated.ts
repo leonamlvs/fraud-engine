@@ -1,0 +1,132 @@
+import { createHash } from "node:crypto";
+import type { IncomingHttpHeaders } from "node:http";
+import type { Knex } from "knex";
+import {
+  AssessmentProblem,
+  invalid,
+  isRecord,
+  uuid,
+} from "../assessments/input";
+import type { AssessmentStore } from "../assessments/store";
+import { withTenantTransaction } from "../persistence/tenant-context";
+import { serviceContext, type AuthorizeService } from "../service-auth";
+
+const phases = { prepare: 1, seed: 2, activate: 3 } as const;
+const sentinel = "00000000-0000-0000-0000-000000000000";
+
+function sessionKey(value: string) {
+  if (!uuid.test(value) || value === sentinel) throw invalid();
+  return value.toLowerCase();
+}
+
+export function createCoordinatedDemo(
+  db: Knex,
+  authorize: AuthorizeService,
+  assessments: AssessmentStore,
+) {
+  async function identity(headers: IncomingHttpHeaders) {
+    const result = await serviceContext(authorize, headers);
+    if (result.status !== 200)
+      throw new AssessmentProblem(result.status, "DEMO_AUTHORIZATION_FAILED");
+    const { integrationId, tenantId } = result.body;
+    const owner = createHash("sha256")
+      .update(
+        JSON.stringify([
+          integrationId,
+          result.identity.clientId,
+          result.identity.subject,
+        ]),
+      )
+      .digest("hex");
+    return { integrationId, tenantId, owner };
+  }
+
+  return {
+    assessments,
+    async phase(
+      headers: IncomingHttpHeaders,
+      rawSession: string,
+      phase: string,
+      input: unknown,
+    ) {
+      const { tenantId, owner } = await identity(headers);
+      const sessionId = sessionKey(rawSession);
+      if (
+        !Object.hasOwn(phases, phase) ||
+        !isRecord(input) ||
+        Object.keys(input).length !== 3
+      )
+        throw invalid();
+      const { resetId, generation, expiresAt } = input;
+      if (
+        typeof resetId !== "string" ||
+        !uuid.test(resetId) ||
+        typeof generation !== "number" ||
+        !Number.isSafeInteger(generation) ||
+        generation < 1 ||
+        typeof expiresAt !== "string" ||
+        !Number.isFinite(Date.parse(expiresAt)) ||
+        new Date(expiresAt).toISOString() !== expiresAt
+      )
+        throw invalid();
+      const status = await withTenantTransaction(db, tenantId, async (trx) => {
+        const {
+          rows: [result],
+        } = await trx.raw<{ rows: [{ status: number }] }>(
+          "SELECT public.coordinate_demo_reset(?, ?, ?, ?, ?, ?, ?) AS status",
+          [
+            tenantId,
+            sessionId,
+            owner,
+            resetId,
+            generation,
+            expiresAt,
+            phases[phase as keyof typeof phases],
+          ],
+        );
+        return result.status;
+      }).catch((error: unknown) => {
+        if (isRecord(error) && error.code === "P0004") return 410;
+        throw error;
+      });
+      if (status !== 200)
+        throw new AssessmentProblem(
+          status,
+          (
+            {
+              403: "DEMO_AUTHORIZATION_FAILED",
+              404: "DEMO_SESSION_NOT_FOUND",
+              409: "DEMO_RESET_CONFLICT",
+              410: "DEMO_SESSION_EXPIRED",
+            } as Record<number, string>
+          )[status] ?? "DEMO_UNAVAILABLE",
+        );
+      return { sessionId, resetId: resetId.toLowerCase(), generation, phase };
+    },
+    async scope(
+      headers: IncomingHttpHeaders,
+      rawSession: string,
+      rawGeneration: string,
+    ) {
+      const { tenantId, integrationId, owner } = await identity(headers);
+      const sessionId = sessionKey(rawSession);
+      const generation = Number(rawGeneration);
+      if (
+        !/^[1-9]\d{0,15}$/.test(rawGeneration) ||
+        !Number.isSafeInteger(generation)
+      )
+        throw invalid();
+      const owned = await withTenantTransaction(db, tenantId, async (trx) => {
+        const {
+          rows: [result],
+        } = await trx.raw<{ rows: [{ owned: boolean }] }>(
+          "SELECT public.owns_coordinated_demo(?, ?, ?) AS owned",
+          [tenantId, sessionId, owner],
+        );
+        return result.owned;
+      });
+      if (!owned) throw new AssessmentProblem(404, "DEMO_SESSION_NOT_FOUND");
+      return { tenantId, integrationId, demo: { sessionId, generation } };
+    },
+  };
+}

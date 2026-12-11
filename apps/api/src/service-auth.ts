@@ -9,7 +9,11 @@ type ServiceContext = { integrationId: string; tenantId: string };
 type Grant = ServiceContext & { clientId: string; subject: string };
 
 type Decision =
-  | { status: 200; body: ServiceContext }
+  | {
+      status: 200;
+      body: ServiceContext;
+      identity: { subject: string; clientId: string };
+    }
   | { status: 401 | 403 | 404 | 503; body: { error: string } };
 
 type AuthorizeService = (token: string) => Promise<Decision>;
@@ -136,6 +140,7 @@ export function createServiceAuthorizer(
       return {
         status: 200,
         body: { integrationId: grant.integrationId, tenantId: grant.tenantId },
+        identity: { subject: claims.sub, clientId: claims.client_id },
       };
     } catch {
       return unavailable;
