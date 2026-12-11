@@ -1,7 +1,7 @@
 import { createRuntime } from "./runtime";
 
 async function main() {
-  const runtime = createRuntime(process.env);
+  const runtime = createRuntime(process.env, "fraud-engine-assessment-worker");
   try {
     runtime.startAssessmentWorker();
     const stop = () => {
