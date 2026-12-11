@@ -27,6 +27,7 @@ import {
 } from "./store";
 import { evaluateSnapshot, type Evaluation } from "./evaluation";
 import type { ProviderAttempt, ProviderContext } from "./providers";
+import { DemoGenerationUnavailable } from "../persistence/demo-session";
 
 export const assessmentConsumer = "fe.assessment.worker.v1";
 export type AssessmentCommand = {
@@ -34,6 +35,7 @@ export type AssessmentCommand = {
   assessmentId: string;
   tenantId: string;
   integrationId: string;
+  demo?: NonNullable<IntegrationScope["demo"]>;
 };
 
 export class InvalidAssessmentJob extends Error {}
@@ -47,7 +49,7 @@ export function commandScope(job: AssessmentCommand): IntegrationScope {
   return {
     tenantId: job.tenantId,
     integrationId: job.integrationId,
-    demo: null,
+    demo: job.demo ?? null,
   };
 }
 
@@ -91,7 +93,7 @@ type ReservedAssessment = {
   correlationId: string;
 };
 
-export function createDispatch(db: Knex) {
+export function createDispatch(db: Knex, coordinated = false) {
   async function recoverOne(scope: IntegrationScope) {
     return withIntegrationTransaction(db, scope, async (trx, identity) => {
       const row = await executionWithDeadline(trx)
@@ -175,6 +177,7 @@ export function createDispatch(db: Knex) {
         assessmentId: next.assessment_id,
         tenantId: identity.tenant_id,
         integrationId: identity.integration_id,
+        ...(scope.demo ? { demo: scope.demo } : {}),
       };
       await load.increment("running");
       await trx("public.assessment_worker_slot")
@@ -221,13 +224,38 @@ export function createDispatch(db: Knex) {
         );
         if (!lock.obtained) return [];
         const scopes = await pendingScopes(trx);
+        if (coordinated) {
+          const { rows } = await trx.raw<{
+            rows: {
+              tenant_id: string;
+              integration_id: string;
+              session_id: string;
+              generation: string;
+            }[];
+          }>("SELECT * FROM public.pending_coordinated_demo_scopes()");
+          scopes.push(
+            ...rows.map((row) => ({
+              tenantId: row.tenant_id,
+              integrationId: row.integration_id,
+              demo: {
+                sessionId: row.session_id,
+                generation: Number(row.generation),
+              },
+            })),
+          );
+        }
         for (const scope of scopes) {
           for (
             let count = 0;
             count < assessmentLimits.pendingPerTenant;
             count++
           ) {
-            if (!(await recoverOne(scope))) break;
+            if (
+              !(await recoverOne(scope).catch((error: unknown) =>
+                fencedDemo(error, scope),
+              ))
+            )
+              break;
           }
         }
         if (!reserveJobs) return [];
@@ -245,13 +273,15 @@ export function createDispatch(db: Knex) {
           for (const scope of rotate(
             tenants.get(tenant) ?? [],
             lastIntegration.get(tenant),
-            (item) => item.integrationId,
+            dispatchKey,
           )) {
-            const reserved = await reserve(scope);
+            const reserved = await reserve(scope).catch((error: unknown) =>
+              fencedDemo(error, scope),
+            );
             if (reserved) {
               queued.push(reserved);
               lastTenant = tenant;
-              lastIntegration.set(tenant, scope.integrationId);
+              lastIntegration.set(tenant, dispatchKey(scope));
               break;
             }
           }
@@ -260,6 +290,16 @@ export function createDispatch(db: Knex) {
       });
     },
   };
+}
+
+function fencedDemo(error: unknown, scope: IntegrationScope) {
+  if (!scope.demo || !(error instanceof DemoGenerationUnavailable)) throw error;
+}
+
+function dispatchKey(scope: IntegrationScope) {
+  return (
+    scope.integrationId + (scope.demo ? "\u001f" + scope.demo.sessionId : "")
+  );
 }
 
 function rotate<T>(items: T[], last?: string, key = (item: T) => String(item)) {
@@ -406,6 +446,7 @@ export function createAssessmentHandler(
           job.tenantId,
           job.integrationId,
           correlationId,
+          ...(job.demo ? [job.demo.sessionId, job.demo.generation] : []),
         ]),
       )
       .digest("hex");
