@@ -48,6 +48,8 @@ import {
 } from "./governance/service";
 import { parsePolicyCommand, parsePolicyDraft } from "./governance/input";
 import { parseSimulation, type Simulations } from "./simulations/service";
+import { parseFeedback, parseFeedbackWindow } from "./feedback/input";
+import type { FeedbackStore } from "./feedback/store";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
 
@@ -72,6 +74,7 @@ export interface AppDependencies {
     authorize: ReturnType<typeof createPolicyAuthorization>;
   };
   simulations?: Simulations;
+  feedback?: { store: FeedbackStore; authorize?: AuthorizeService };
 }
 
 const APP_DEPENDENCIES = Symbol("APP_DEPENDENCIES");
@@ -125,6 +128,24 @@ class ServiceContextController {
   }
 }
 
+async function integrationContext(
+  authorizer: AuthorizeService,
+  headers: IncomingHttpHeaders,
+  unavailable: string,
+) {
+  const result = await serviceContext(authorizer, headers);
+  if (result.status === 401)
+    throw new AssessmentProblem(401, "UNAUTHENTICATED");
+  if (result.status === 503) throw new AssessmentProblem(503, unavailable);
+  if (result.status !== 200 || !uuid.test(result.body.tenantId))
+    throw new AssessmentProblem(403, "FORBIDDEN");
+  return {
+    ...result.body,
+    tenantId: result.body.tenantId.toLowerCase(),
+    demo: null,
+  };
+}
+
 async function assessmentContext(
   dependencies: AppDependencies,
   action: "read" | "write" | "cancel",
@@ -134,21 +155,98 @@ async function assessmentContext(
   const store = dependencies.assessments;
   if (!authorizer || !store)
     throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
-  const result = await serviceContext(authorizer, headers);
-  if (result.status === 401)
-    throw new AssessmentProblem(401, "UNAUTHENTICATED");
-  if (result.status === 503)
-    throw new AssessmentProblem(503, "ASSESSMENT_UNAVAILABLE");
-  if (result.status !== 200 || !uuid.test(result.body.tenantId))
-    throw new AssessmentProblem(403, "FORBIDDEN");
   return {
     store,
-    scope: {
-      ...result.body,
-      tenantId: result.body.tenantId.toLowerCase(),
-      demo: null,
-    },
+    scope: await integrationContext(
+      authorizer,
+      headers,
+      "ASSESSMENT_UNAVAILABLE",
+    ),
   };
+}
+
+@Controller("v1/feedback")
+class FeedbackController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  @Post()
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  async record(@Headers() headers: IncomingHttpHeaders, @Body() body: unknown) {
+    const feedback = this.dependencies.feedback;
+    if (!feedback?.authorize)
+      throw new AssessmentProblem(503, "FEEDBACK_UNAVAILABLE");
+    const scope = await integrationContext(
+      feedback.authorize,
+      headers,
+      "FEEDBACK_UNAVAILABLE",
+    );
+    if (!isIdentifier(headers["idempotency-key"])) throw invalid();
+    return feedback.store.record(
+      scope,
+      headers["idempotency-key"],
+      parseFeedback(body),
+    );
+  }
+
+  @Get("analytics")
+  @Header("Cache-Control", "no-store")
+  async analytics(
+    @Headers() headers: IncomingHttpHeaders,
+    @Query("days") days: unknown,
+    @Query("maturityDays") maturityDays: unknown,
+  ) {
+    const feedback = this.dependencies.feedback;
+    if (!feedback?.authorize)
+      throw new AssessmentProblem(503, "FEEDBACK_UNAVAILABLE");
+    const scope = await integrationContext(
+      feedback.authorize,
+      headers,
+      "FEEDBACK_UNAVAILABLE",
+    );
+    return feedback.store.analytics(
+      scope,
+      parseFeedbackWindow(days, maturityDays),
+    );
+  }
+}
+
+@Controller("v1/admin/feedback")
+class FeedbackAdminController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  @Get()
+  @Header("Cache-Control", "no-store")
+  async analytics(
+    @Req() request: Request,
+    @Query("days") days: unknown,
+    @Query("maturityDays") maturityDays: unknown,
+  ) {
+    const { operator, reviews, feedback } = this.dependencies;
+    if (!operator || !reviews || !feedback)
+      throw new AssessmentProblem(404, "FEEDBACK_NOT_FOUND");
+    const authorization = await operator.authorize(request, ["risk-analyst"]);
+    if ("status" in authorization) {
+      const codes = {
+        401: "OPERATOR_LOGIN_REQUIRED",
+        403: "FEEDBACK_FORBIDDEN",
+        503: "FEEDBACK_UNAVAILABLE",
+      };
+      throw new AssessmentProblem(
+        authorization.status,
+        codes[authorization.status],
+      );
+    }
+    const scope = await reviews.authorize(authorization.subject);
+    return feedback.store.analytics(
+      scope,
+      parseFeedbackWindow(days, maturityDays),
+    );
+  }
 }
 
 @Controller("v1/assessments")
@@ -448,6 +546,8 @@ class SimulationsController {
     ReviewCasesController,
     PolicyController,
     SimulationsController,
+    FeedbackController,
+    FeedbackAdminController,
   ],
 })
 class HealthModule {}
@@ -478,8 +578,12 @@ export async function createApp(
       const http = host.switchToHttp();
       const request = http.getRequest<Request>();
       const simulationRoute = /^\/v1\/simulations(?:\/|$)/i.test(request.path);
+      const feedbackRoute = /^\/v1\/(?:admin\/)?feedback(?:\/|$)/i.test(
+        request.path,
+      );
       if (
         !simulationRoute &&
+        !feedbackRoute &&
         !/^\/(?:v1\/admin\/(?:review-cases|policies)|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
           request.path,
         )
@@ -498,21 +602,25 @@ export async function createApp(
         else if (status === 404)
           problem = new AssessmentProblem(
             404,
-            simulationRoute
-              ? "SIMULATION_NOT_FOUND"
-              : policyRoute
-                ? "POLICY_NOT_FOUND"
-                : "ASSESSMENT_NOT_FOUND",
+            feedbackRoute
+              ? "FEEDBACK_NOT_FOUND"
+              : simulationRoute
+                ? "SIMULATION_NOT_FOUND"
+                : policyRoute
+                  ? "POLICY_NOT_FOUND"
+                  : "ASSESSMENT_NOT_FOUND",
           );
       }
       if (!(problem instanceof AssessmentProblem)) {
-        const code = simulationRoute
-          ? "SIMULATION_UNAVAILABLE"
-          : policyRoute
-            ? "POLICY_UNAVAILABLE"
-            : request.path.startsWith("/v1/admin/")
-              ? "REVIEW_UNAVAILABLE"
-              : "ASSESSMENT_UNAVAILABLE";
+        const code = feedbackRoute
+          ? "FEEDBACK_UNAVAILABLE"
+          : simulationRoute
+            ? "SIMULATION_UNAVAILABLE"
+            : policyRoute
+              ? "POLICY_UNAVAILABLE"
+              : request.path.startsWith("/v1/admin/")
+                ? "REVIEW_UNAVAILABLE"
+                : "ASSESSMENT_UNAVAILABLE";
         dependencies.logger.warn({ code }, "Assessment operation failed");
         problem = new AssessmentProblem(503, code);
       }

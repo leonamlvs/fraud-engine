@@ -17,6 +17,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { currency, dateTime, Panel, request, type Language } from "./panel";
 import { Policies } from "./policies";
+import { FeedbackAnalytics } from "./feedback";
 import { Simulations } from "./simulations";
 import "./styles.css";
 
@@ -419,12 +420,18 @@ if (root)
     <Panel title={title}>
       {(lang, roles) => {
         const views = [];
-        if (roles.includes("risk-analyst"))
+        if (roles.includes("risk-analyst")) {
           views.push({
             key: "review",
             label: lang === "pt" ? "Mesa de revisão" : "Review desk",
             children: <Desk lang={lang} />,
           });
+          views.push({
+            key: "feedback",
+            label: "Feedback",
+            children: <FeedbackAnalytics lang={lang} />,
+          });
+        }
         if (roles.some((role) => role.startsWith("policy-"))) {
           views.push({
             key: "policies",
