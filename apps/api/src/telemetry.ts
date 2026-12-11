@@ -6,9 +6,13 @@ import {
   trace,
   type Tracer,
 } from "@opentelemetry/api";
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import {
+  BatchSpanProcessor,
+  ConsoleSpanExporter,
   SimpleSpanProcessor,
+  type SpanProcessor,
   type SpanExporter,
 } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
@@ -16,9 +20,44 @@ import type { RequestHandler } from "express";
 import type { Logger } from "pino";
 
 export function createTracing(serviceName: string, exporter?: SpanExporter) {
+  return registerTracing(
+    serviceName,
+    exporter && new SimpleSpanProcessor(exporter),
+  );
+}
+
+export function createRuntimeTracing(
+  serviceName: string,
+  env: NodeJS.ProcessEnv,
+) {
+  if (env.OTEL_TRACES_EXPORTER === "otlp") {
+    const exporter = new OTLPTraceExporter({
+      ...(env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+        ? { url: env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }
+        : {}),
+      timeoutMillis: 3000,
+    });
+    return registerTracing(
+      serviceName,
+      new BatchSpanProcessor(exporter, {
+        maxQueueSize: 1024,
+        maxExportBatchSize: 128,
+        exportTimeoutMillis: 4000,
+      }),
+    );
+  }
+  return createTracing(
+    serviceName,
+    env.OTEL_TRACES_EXPORTER === "console"
+      ? new ConsoleSpanExporter()
+      : undefined,
+  );
+}
+
+function registerTracing(serviceName: string, processor?: SpanProcessor) {
   const provider = new NodeTracerProvider({
     resource: resourceFromAttributes({ "service.name": serviceName }),
-    spanProcessors: exporter ? [new SimpleSpanProcessor(exporter)] : [],
+    spanProcessors: processor ? [processor] : [],
   });
   provider.register();
   return { provider, tracer: provider.getTracer(serviceName) };

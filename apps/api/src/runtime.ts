@@ -7,7 +7,6 @@ import {
 } from "./governance/service";
 import { createSimulations } from "./simulations/service";
 import { createFeedbackStore } from "./feedback/store";
-import { ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
 import knex from "knex";
 import { Pool } from "pg";
 import pino from "pino";
@@ -29,7 +28,7 @@ import {
   rabbitEndpoint,
 } from "./messaging/rabbitmq";
 import { createCallbackRelay, loadCallbackTargets } from "./messaging/callback";
-import { createTracing } from "./telemetry";
+import { createRuntimeTracing } from "./telemetry";
 import { createCoordinatedDemo } from "./demo/coordinated";
 import { DemoGenerationUnavailable } from "./persistence/demo-session";
 
@@ -98,7 +97,10 @@ function background(
   };
 }
 
-export function createRuntime(env: NodeJS.ProcessEnv) {
+export function createRuntime(
+  env: NodeJS.ProcessEnv,
+  processName = serviceName,
+) {
   const config = loadConfig(env);
   const transport = env.ASSESSMENT_TRANSPORT ?? "postgres";
   if (transport !== "postgres" && transport !== "rabbitmq")
@@ -135,17 +137,13 @@ export function createRuntime(env: NodeJS.ProcessEnv) {
   };
   const logger = pino({
     base: {
-      service: serviceName,
+      service: processName,
       environment: env.NODE_ENV ?? "development",
       version: "0.0.0",
     },
     timestamp: pino.stdTimeFunctions.isoTime,
   });
-  const exporter =
-    env.OTEL_TRACES_EXPORTER === "console"
-      ? new ConsoleSpanExporter()
-      : undefined;
-  const tracing = createTracing(serviceName, exporter);
+  const tracing = createRuntimeTracing(processName, env);
   const pool = createPool(config.databaseUrl);
   const database = knex({
     client: "pg",
