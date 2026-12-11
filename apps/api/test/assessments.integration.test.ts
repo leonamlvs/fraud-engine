@@ -323,11 +323,17 @@ test("coordinated prepare fences an in-flight evaluation and releases its capaci
   const job = await createDispatch(appDb).reserve(scope(1));
   assert(job);
   expect(job.command.demo).toEqual(scope(1).demo);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  let markEntered!: () => void;
+  let resume!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
   const handler = createAssessmentHandler(appDb, async (snapshot, context) => {
-    entered.resolve();
-    await release.promise;
+    markEntered();
+    await release;
     return evaluateSnapshot(snapshot, context);
   });
   const finished = handler(job.command, job.correlationId);
@@ -335,7 +341,7 @@ test("coordinated prepare fences an in-flight evaluation and releases its capaci
     DemoGenerationUnavailable,
   );
   try {
-    await entered.promise;
+    await entered;
     expect(await load()).toEqual({
       pending: previous.pending + 1,
       running: previous.running + 1,
@@ -368,7 +374,7 @@ test("coordinated prepare fences an in-flight evaluation and releases its capaci
       assessment,
     );
     expect(fresh.assessmentId).not.toBe(accepted.assessmentId);
-    release.resolve();
+    resume();
     await rejected;
     expect(
       await admin("assessment_result")
@@ -381,7 +387,7 @@ test("coordinated prepare fences an in-flight evaluation and releases its capaci
     ).toMatchObject({ decision: "APPROVE", demoGenerationId: 2 });
     expect(await load()).toEqual(previous);
   } finally {
-    release.resolve();
+    resume();
     await Promise.allSettled([finished, rejected]);
   }
 }, 15_000);
