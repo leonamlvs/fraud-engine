@@ -1,7 +1,10 @@
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import type { AddressInfo } from "node:net";
-import { createCallbackRelay } from "../src/messaging/callback";
+import {
+  callbackDestination,
+  createCallbackRelay,
+} from "../src/messaging/callback";
 import assert from "node:assert/strict";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
@@ -33,6 +36,10 @@ const scopeA = {
 const scopeAOther = {
   ...scopeA,
   integrationId: "assessment-test-other-" + randomUUID(),
+};
+const feedbackScope = {
+  ...scopeA,
+  integrationId: "feedback-test-" + randomUUID(),
 };
 const demoSessions = [randomUUID(), randomUUID()];
 const scopeB = {
@@ -166,6 +173,7 @@ afterAll(async () => {
           scopeA.integrationId,
           scopeAOther.integrationId,
           scopeB.integrationId,
+          feedbackScope.integrationId,
         ];
         const executions = await trx("assessment_execution")
           .whereIn("integration_id", integrations)
@@ -184,6 +192,9 @@ afterAll(async () => {
               .decrement("pending", pending);
         }
         for (const table of [
+          "feedback_request",
+          "feedback_revision",
+          "feedback_source",
           "outbox_delivery",
           "inbox",
           "outbox",
@@ -252,6 +263,173 @@ async function processPending(scope: IntegrationScope = scopeA) {
   }
   throw new Error("Assessment test queue did not drain");
 }
+
+test("late feedback corrects mature rates without altering decisions or crossing RLS scopes", async () => {
+  const [a, b] = await Promise.all([
+    token(
+      clientA,
+      process.env.KEYCLOAK_SERVICE_A_SECRET,
+      "identity-audience assessments:feedback",
+    ),
+    token(
+      clientB,
+      process.env.KEYCLOAK_SERVICE_B_SECRET,
+      "identity-audience assessments:feedback",
+    ),
+  ]);
+  await writeFile(
+    grantsFile,
+    JSON.stringify([
+      { ...grants[0], integrationId: feedbackScope.integrationId },
+      grants[1],
+    ]),
+    { mode: 0o600 },
+  );
+  const [approved, declined] = await Promise.all([
+    post(payload()).expect(202),
+    post({
+      ...payload(),
+      context: { deviceRef: "synthetic-device-blocked" },
+    }).expect(202),
+  ]);
+  const assessmentId = approved.body.assessmentId as string;
+  const declinedId = declined.body.assessmentId as string;
+  await processPending(feedbackScope);
+  const decisions = () =>
+    admin("assessment_result")
+      .whereIn("assessment_id", [assessmentId, declinedId])
+      .orderBy("assessment_id");
+  const original = await decisions();
+  expect(original.map((row) => row.decision).sort()).toEqual([
+    "APPROVE",
+    "DECLINE",
+  ]);
+
+  const base = "/v1/feedback";
+  const send = (body: object, key = randomUUID(), authorization = a) =>
+    api
+      .post(base)
+      .auth(authorization, { type: "bearer" })
+      .set("Idempotency-Key", key)
+      .send(body);
+  const analytics = (maturityDays = 0) =>
+    api
+      .get(`${base}/analytics?days=30&maturityDays=${maturityDays}`)
+      .auth(a, { type: "bearer" })
+      .expect(200);
+  const externalFeedbackId = randomUUID();
+  const feedback = {
+    assessmentId,
+    externalFeedbackId,
+    revision: 1,
+    observedAt: new Date().toISOString(),
+    paymentRef: "card-01",
+    evidence: "SYNTHETIC_OPERATOR",
+    kind: "DISPUTE",
+    label: null,
+    dispute: {
+      status: "OPEN",
+      reason: "UNRECOGNIZED_TRANSACTION",
+      amountMinor: 1000,
+      currency: "BRL",
+    },
+  };
+  const key = randomUUID();
+  await send(feedback, key, tokens.a).expect(403);
+  await send(feedback, key, b).expect(404);
+  await send({ ...feedback, label: "FRAUD" }, key).expect(400);
+  await send({ ...feedback, paymentRef: "unknown" }, key).expect(422);
+  await send(feedback, key).expect(200, { externalFeedbackId, revision: 1 });
+  await send(feedback, key).expect(200);
+  await send(feedback).expect(200);
+  await send(
+    { ...feedback, dispute: { ...feedback.dispute, amountMinor: 200 } },
+    key,
+  ).expect(409);
+  expect((await analytics()).body).toMatchObject({
+    total: 2,
+    matured: 2,
+    unlabeledMatured: 2,
+    disputed: 1,
+    lostDisputes: 0,
+    initialApproved: 1,
+    initialDeclined: 1,
+    confusionMatrix: { tp: 0, fp: 0, tn: 0, fn: 0 },
+    falseNegativeRate: { value: null, denominator: 0 },
+  });
+
+  const final = {
+    ...feedback,
+    revision: 3,
+    label: "FRAUD",
+    dispute: { ...feedback.dispute, status: "LOST" },
+  };
+  await send(final).expect(200);
+  await send({ ...final, revision: 2, label: "LEGITIMATE" }).expect(200);
+  const legitimateDecline = {
+    assessmentId: declinedId,
+    externalFeedbackId: randomUUID(),
+    revision: 1,
+    observedAt: feedback.observedAt,
+    paymentRef: null,
+    evidence: "SYNTHETIC_SIMULATOR",
+    kind: "OUTCOME",
+    label: "LEGITIMATE",
+  };
+  await send(legitimateDecline).expect(200);
+  expect((await analytics()).body).toMatchObject({
+    disputed: 1,
+    lostDisputes: 1,
+    labeled: 2,
+    confusionMatrix: { tp: 0, fp: 1, tn: 0, fn: 1 },
+    falseNegativeRate: { value: 1, denominator: 1 },
+    falsePositiveRate: { value: 1, denominator: 1 },
+  });
+  expect((await analytics(7)).body).toMatchObject({
+    total: 2,
+    matured: 0,
+    labeled: 0,
+    labelCoverage: { value: null, denominator: 0 },
+  });
+
+  await send({
+    ...legitimateDecline,
+    externalFeedbackId: randomUUID(),
+    label: "FRAUD",
+  }).expect(200);
+  await send({
+    ...final,
+    revision: 4,
+    label: "LEGITIMATE",
+    dispute: { ...final.dispute, status: "WON" },
+  }).expect(200);
+  expect((await analytics()).body).toMatchObject({
+    labeled: 1,
+    conflicting: 1,
+    lostDisputes: 0,
+    labelCoverage: { value: 0.5, denominator: 2 },
+    coverageByDecision: {
+      approved: { value: 1, denominator: 1 },
+      declined: { value: 0, denominator: 1 },
+    },
+    confusionMatrix: { tp: 0, fp: 0, tn: 1, fn: 0 },
+  });
+  expect(
+    await admin("feedback_revision")
+      .where({ external_id: externalFeedbackId })
+      .orderBy("revision")
+      .pluck("revision"),
+  ).toEqual([1, 2, 3, 4]);
+  expect(await decisions()).toEqual(original);
+  expect(
+    await appDb("feedback_revision").where({ external_id: externalFeedbackId }),
+  ).toEqual([]);
+  await expect(
+    appDb("feedback_revision")
+      .where({ external_id: externalFeedbackId })
+      .update({ revision: 5 }),
+  ).rejects.toMatchObject({ code: "42501" });
+}, 15_000);
 
 test("HTTP rejects invalid scope, tenant overrides and malformed or oversized bodies before persistence", async () => {
   const assessment = payload();
@@ -935,8 +1113,14 @@ test("authorized cancellation before and after review publishes a monotonic tech
 });
 
 test("callback relay signs raw bytes and retries the same event after an unsuccessful receipt", async () => {
+  const accepted = await post(payload(), randomUUID(), tokens.b).expect(202);
+  await processPending(scopeB);
   const row = await admin("outbox")
-    .where({ integration_id: scopeB.integrationId, type: "risk.decision.v1" })
+    .where({
+      assessment_id: accepted.body.assessmentId,
+      type: "risk.decision.v1",
+    })
+    .orderBy("aggregate_version")
     .first();
   assert(row);
   const secret = randomBytes(32);
@@ -984,7 +1168,7 @@ test("callback relay signs raw bytes and retries the same event after an unsucce
     expect(delivered[0]?.verified).toBe(true);
     expect(
       await admin("outbox_delivery")
-        .where("message_id", row.message_id)
+        .where({ message_id: row.message_id, destination: callbackDestination })
         .first(),
     ).toMatchObject({ status: "CONFIRMED", attempts: 2 });
   } finally {
