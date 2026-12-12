@@ -111,7 +111,10 @@ export async function evaluateSnapshot(
           ...(retry
             ? {
                 retryAfterMs: Math.max(
-                  ...failures.map((failure) => failure.retryAfterMs ?? 0),
+                  ...failures.map(
+                    (failure) =>
+                      failure.retryAfterMs ?? failure.circuitRetryAfterMs ?? 0,
+                  ),
                 ),
               }
             : {}),

@@ -829,19 +829,27 @@ test("versioned providers persist normalized attempts and fail closed within the
       customer: "synthetic-bureau-unavailable",
       decision: null,
       statuses: ["UNAVAILABLE", "UNAVAILABLE", "UNAVAILABLE"],
+      independentTenant: true,
     },
   ] as const;
   const accepted = await Promise.all(
-    fixtures.map(async (fixture) => ({
-      ...fixture,
-      id: (await post(payload(fixture.customer)).expect(202)).body
-        .assessmentId as string,
-    })),
+    fixtures.map(async (fixture) => {
+      // Timeout and outage are independent retry controls, each with its own breaker scope.
+      const token = "independentTenant" in fixture ? tokens.b : tokens.a;
+      return {
+        ...fixture,
+        token,
+        id: (
+          await post(payload(fixture.customer), randomUUID(), token).expect(202)
+        ).body.assessmentId as string,
+      };
+    }),
   );
 
   await vi.waitFor(
     async () => {
       await processPending();
+      await processPending(scopeB);
       expect(
         await admin("assessment_result").whereIn(
           "assessment_id",
@@ -852,8 +860,8 @@ test("versioned providers persist normalized attempts and fail closed within the
     { timeout: 4500, interval: 80 },
   );
 
-  for (const { id, decision, statuses } of accepted) {
-    const current = await get(id).expect(200);
+  for (const { id, decision, statuses, token } of accepted) {
+    const current = await get(id, token).expect(200);
     expect(current.body).toMatchObject({ decision, decisionVersion: 1 });
     expect(current.body).not.toHaveProperty("providers");
     const records = await admin("assessment_provider_attempt")
@@ -865,6 +873,7 @@ test("versioned providers persist normalized attempts and fail closed within the
         attempt: index + 1,
         provider_version: "synthetic-v1",
         cost_units: 1,
+        circuit_open: false,
       });
       expect(entry.elapsed_ms).toBeGreaterThanOrEqual(0);
       if (entry.status !== "OK") expect(entry.score).toBeNull();
