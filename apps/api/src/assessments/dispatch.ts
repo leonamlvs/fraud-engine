@@ -27,6 +27,7 @@ import {
 } from "./store";
 import { evaluateSnapshot, type Evaluation } from "./evaluation";
 import type { ProviderAttempt, ProviderContext } from "./providers";
+import { createProviderCircuit } from "./provider-circuit";
 import { DemoGenerationUnavailable } from "../persistence/demo-session";
 
 export const assessmentConsumer = "fe.assessment.worker.v1";
@@ -320,6 +321,7 @@ async function evaluateWithin(
   budget: number,
   attempt: number,
   canStart: ProviderContext["canStart"],
+  providerPermit: ProviderContext["providerPermit"],
 ) {
   const signal = AbortSignal.timeout(budget);
   const context = {
@@ -327,6 +329,7 @@ async function evaluateWithin(
     expiresAt: performance.now() + budget,
     attempt,
     canStart,
+    providerPermit,
   };
   const result = await Promise.race([
     Promise.resolve().then(() => evaluator(snapshot, context)),
@@ -347,6 +350,7 @@ export function createAssessmentHandler(
   db: Knex,
   evaluator: Evaluator = evaluateSnapshot,
 ) {
+  const permit = createProviderCircuit();
   return async (job: AssessmentCommand, correlationId: string) => {
     const start = performance.now();
     const scope = commandScope(job);
@@ -426,6 +430,16 @@ export function createAssessmentHandler(
         budget,
         started.attempt,
         canStart,
+        (provider) =>
+          permit(
+            [
+              started.snapshot.tenant_id,
+              scope.integrationId,
+              started.snapshot.session_id,
+              started.snapshot.generation,
+            ],
+            provider,
+          ),
       );
       outcome = evaluated.outcome;
       providers = evaluated.providers;
@@ -488,6 +502,8 @@ export function createAssessmentHandler(
               score: provider.value,
               elapsed_ms: provider.elapsedMs,
               retry_after_ms: provider.retryAfterMs,
+              circuit_open: provider.circuitRetryAfterMs !== undefined,
+              cost_units: Number(provider.circuitRetryAfterMs === undefined),
             })),
           );
         }

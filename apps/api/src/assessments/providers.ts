@@ -1,6 +1,7 @@
 import { trace } from "@opentelemetry/api";
 import type { ValidatedAssessment } from "../persistence/assessment-acceptance";
 import { syntheticDeviceScore } from "./policy-v1";
+import type { CircuitPermit } from "./provider-circuit";
 
 export type ProviderConcurrency = 1 | 2 | 4;
 export const defaultProviderConcurrency: ProviderConcurrency = 2;
@@ -34,6 +35,7 @@ export type ProviderAttempt = {
   value: number | null;
   elapsedMs: number;
   retryAfterMs: number | null;
+  circuitRetryAfterMs?: number;
 };
 
 export type ProviderContext = {
@@ -41,6 +43,7 @@ export type ProviderContext = {
   expiresAt: number;
   attempt: number;
   canStart: () => Promise<boolean>;
+  providerPermit?: (provider: Provider["name"]) => CircuitPermit;
 };
 
 const adapterVersion = "synthetic-v1";
@@ -119,9 +122,24 @@ async function lookup(
         "provider.version": adapterVersion,
       },
     },
-    async (span) => {
+    async (span): Promise<ProviderAttempt> => {
       const start = performance.now();
+      const permit = context.providerPermit?.(provider.name);
       try {
+        if (permit && "retryAfterMs" in permit) {
+          span.setAttribute("provider.circuit_open", true);
+          span.setAttribute("provider.status", "UNAVAILABLE");
+          return {
+            provider: provider.name,
+            version: adapterVersion,
+            field: provider.field,
+            status: "UNAVAILABLE",
+            value: null,
+            elapsedMs: 0,
+            retryAfterMs: null,
+            circuitRetryAfterMs: permit.retryAfterMs,
+          };
+        }
         const latency =
           provider.name === "bureau" &&
           input.customerRef === "synthetic-bureau-timeout"
@@ -145,6 +163,14 @@ async function lookup(
           reply.value <= 100;
         const status: ProviderStatus =
           reply.status === "OK" && !valid ? "INVALID" : reply.status;
+        permit?.settle(
+          status === "UNAVAILABLE" ||
+            (status === "TIMEOUT" && budget === providerTimeoutMs)
+            ? "failed"
+            : status === "TIMEOUT"
+              ? "aborted"
+              : "healthy",
+        );
         span.setAttribute("provider.status", status);
         return {
           provider: provider.name,
@@ -157,6 +183,7 @@ async function lookup(
             reply.status === "RATE_LIMITED" ? reply.retryAfterMs : null,
         };
       } finally {
+        if (permit && "settle" in permit) permit.settle("aborted");
         span.end();
       }
     },

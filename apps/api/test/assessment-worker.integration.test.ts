@@ -580,6 +580,58 @@ test("a saturated tenant cannot reserve the other tenant's capacity", async () =
   ]);
 }, 12_000);
 
+test("an open provider circuit records a skipped call and does not affect another tenant", async () => {
+  const dispatch = createDispatch(db);
+  const handle = createAssessmentHandler(db);
+  const source = { ...scopes.a, integrationId: "worker-provider-circuit-a" };
+  const other = { ...scopes.b, integrationId: "worker-provider-circuit-b" };
+  async function assess(scope: IntegrationScope, customerRef: string) {
+    const { assessmentId } = await store.create(scope, randomUUID(), {
+      ...request(),
+      customerRef,
+    });
+    // Keep one attempt per assessment while preserving a full provider budget.
+    await admin("assessment_snapshot")
+      .where({ assessment_id: assessmentId })
+      .update({
+        deadline_at: admin.raw("clock_timestamp() + interval '1 second'"),
+      });
+    const reserved = await dispatch.reserve(scope);
+    assert(reserved);
+    await handle(reserved.command, reserved.correlationId);
+    return assessmentId;
+  }
+  for (let count = 0; count < 3; count++) {
+    const id = await assess(source, "synthetic-bureau-unavailable");
+    expect(await view(source, id)).toMatchObject({
+      status: "ERROR",
+      decision: null,
+    });
+  }
+  const blocked = await assess(source, "synthetic-visitor");
+  const healthy = await assess(other, "synthetic-visitor");
+  expect(await view(source, blocked)).toMatchObject({
+    status: "ERROR",
+    decision: null,
+  });
+  expect(await view(other, healthy)).toMatchObject({
+    status: "COMPLETED",
+    decision: "APPROVE",
+  });
+  expect(
+    await admin("assessment_provider_attempt")
+      .where({ assessment_id: blocked, provider: "bureau" })
+      .first("status", "elapsed_ms", "circuit_open", "cost_units"),
+  ).toEqual({
+    status: "UNAVAILABLE",
+    elapsed_ms: 0,
+    circuit_open: true,
+    cost_units: 0,
+  });
+  await expectCounts(blocked, 1);
+  await expectCounts(healthy, 1);
+});
+
 test("the normal relay and separate worker process assessments end to end", async () => {
   const env = {
     DATABASE_URL: runtimeUrl,
