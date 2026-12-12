@@ -91,8 +91,7 @@ test("binary metrics use labeled approvals and declines and report coverage sepa
 test("metrics without a denominator are null while valid zeros stay numeric", () => {
   const reviewRule = {
     id: "always-review",
-    when: { op: "gte", field: "features.ordersLastHour", value: 0 },
-    score: 0,
+    when: { op: "exists", field: "features.ordersLastHour" },
     action: "REVIEW",
     reason: "SYNTHETIC_REVIEW",
   };
