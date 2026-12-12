@@ -18,7 +18,7 @@ trap cleanup EXIT
 "${compose[@]}" up -d --wait --wait-timeout 65 postgres
 npm run db:migrate
 npx --no-install vitest run --no-file-parallelism --coverage.enabled \
-  --coverage.reporter=text --coverage.reporter=json-summary --coverage.thresholds.lines=80 --coverage.thresholds.branches=80 \
+  --coverage.reporter=text --coverage.reporter=json-summary --coverage.thresholds.perFile --coverage.thresholds.lines=80 --coverage.thresholds.branches=80 \
   --coverage.include=apps/api/src/assessments/policy.ts \
   --coverage.include=apps/api/src/assessments/evaluation.ts \
   --coverage.include=apps/api/src/persistence/assessment-acceptance.ts \

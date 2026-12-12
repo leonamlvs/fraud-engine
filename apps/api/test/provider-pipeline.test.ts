@@ -16,6 +16,7 @@ import { assessmentLimits } from "../src/persistence/assessment-work";
 function snapshot(
   concurrency: ProviderConcurrency,
   customerRef = "synthetic-bureau-adverse",
+  instrumentRef = "synthetic-risk-blocked",
 ): Snapshot {
   return {
     assessment_id: "e5c011c4-57de-4ede-93dc-77dcc37f3a02",
@@ -44,7 +45,7 @@ function snapshot(
           paymentId: "synthetic-payment",
           method: "CARD",
           amountMinor: 1500,
-          instrumentRef: "synthetic-risk-blocked",
+          instrumentRef,
         },
       ],
       context: { deviceRef: "synthetic-device-01" },
@@ -144,4 +145,45 @@ test("legacy snapshots use the original policy and synchronous device semantics"
   expect(outcome).toMatchObject({ status: "COMPLETED", decision: "APPROVE" });
   expect(providers).toEqual([]);
   expect(canStart).not.toHaveBeenCalled();
+});
+
+test("the current pipeline distinguishes a review from non-retryable missing data", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  async function run(current: Snapshot) {
+    const result = evaluateSnapshot(current, {
+      expiresAt: performance.now() + assessmentLimits.evaluationMs,
+      signal: new AbortController().signal,
+      attempt: 1,
+      canStart: async () => true,
+    });
+    await vi.runAllTimersAsync();
+    return result;
+  }
+  const normal = snapshot(2, "synthetic-visitor", "synthetic-card-1");
+  normal.orders_last_hour = "5";
+  normal.traceparent =
+    "00-2fa1dbca48f94732ad46616ee9ca1f85-03bef938a129e6cf-01";
+  expect((await run(normal)).outcome).toMatchObject({
+    status: "AWAITING_REVIEW",
+    decision: "REVIEW",
+    reason_codes: ["MANUAL_REVIEW"],
+  });
+
+  const invalid = await run(snapshot(2, "synthetic-bureau-invalid"));
+  expect(invalid.outcome).toMatchObject({
+    status: "ERROR",
+    decision: null,
+    explanation: { error: "REQUIRED_SIGNAL_MISSING" },
+  });
+  expect(invalid.retryAfterMs).toBeUndefined();
+  expect(invalid.providers.some(({ status }) => status === "INVALID")).toBe(
+    true,
+  );
+  expect(
+    (await run({ ...normal, pipeline_version: "synthetic-unknown" })).outcome,
+  ).toMatchObject({
+    status: "ERROR",
+    decision: null,
+    explanation: { error: "PIPELINE_UNAVAILABLE" },
+  });
 });
