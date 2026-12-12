@@ -5,12 +5,9 @@ import {
   isIdentifier,
   isRecord,
 } from "../assessments/input";
-import {
-  evaluate,
-  isSignal,
-  isSignalValue,
-  parsePolicy,
-} from "../assessments/policy";
+import { isSignal, isSignalValue, parsePolicy } from "../assessments/policy";
+import { evaluateFixture } from "../assessments/workflow";
+import { isComponent } from "../assessments/workflow-definition";
 
 export function policyDefinition(value: unknown) {
   try {
@@ -66,6 +63,7 @@ export function policyDiff(
   const rules = (policy: PolicyDefinition) =>
     Object.fromEntries(policy.rules.map((rule) => [rule.id, rule]));
   compare(rules(base), rules(proposed), "/rules");
+  compare(base.workflow, proposed.workflow, "/workflow");
   return differences;
 }
 
@@ -76,7 +74,9 @@ export function proof(policy: PolicyDefinition, cases: unknown) {
   const outcomes = cases.map((entry: unknown) => {
     if (
       !isRecord(entry) ||
-      Object.keys(entry).length !== 3 ||
+      Object.keys(entry).some(
+        (key) => !["name", "signals", "expected", "components"].includes(key),
+      ) ||
       !isIdentifier(entry.name) ||
       names.has(entry.name) ||
       !isRecord(entry.signals) ||
@@ -86,6 +86,16 @@ export function proof(policy: PolicyDefinition, cases: unknown) {
         entry.expected !== null)
     )
       throw invalid();
+    const components =
+      entry.components === undefined ? ["CARD" as const] : entry.components;
+    if (
+      !Array.isArray(components) ||
+      components.length < 1 ||
+      components.length > 2 ||
+      !components.every(isComponent) ||
+      new Set(components).size !== components.length
+    )
+      throw invalid();
     const signals: Record<string, number | null> = {};
     for (const [key, value] of Object.entries(entry.signals)) {
       if (!isSignal(key) || (value !== null && !isSignalValue(key, value)))
@@ -93,16 +103,29 @@ export function proof(policy: PolicyDefinition, cases: unknown) {
       signals[key] = value;
     }
     names.add(entry.name);
-    const actual = evaluate(policy, signals).decision;
+    const actual = evaluateFixture(
+      policy,
+      signals,
+      new Set(components),
+    ).decision;
     if (actual !== entry.expected)
       throw new AssessmentProblem(422, "POLICY_TEST_FAILED");
-    return { name: entry.name, signals, expected: entry.expected, actual };
+    return {
+      name: entry.name,
+      signals,
+      expected: entry.expected,
+      actual,
+      ...(entry.components === undefined ? {} : { components }),
+    };
   });
   const baseline = Object.fromEntries(
     policy.requiredSignals.map((signal) => [signal, 0]),
   );
   const requiredSignals = policy.requiredSignals.map((signal) => {
-    const decision = evaluate(policy, { ...baseline, [signal]: null }).decision;
+    const decision = evaluateFixture(policy, {
+      ...baseline,
+      [signal]: null,
+    }).decision;
     if (decision === "APPROVE")
       throw new AssessmentProblem(422, "POLICY_TEST_FAILED");
     return { signal, decision };

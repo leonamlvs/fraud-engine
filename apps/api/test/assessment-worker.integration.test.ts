@@ -29,8 +29,13 @@ import {
   executeType,
 } from "../src/persistence/assessment-work";
 import type { ValidatedAssessment } from "../src/persistence/assessment-acceptance";
-import type { IntegrationScope } from "../src/persistence/integration-scope";
+import {
+  withIntegrationTransaction,
+  type IntegrationScope,
+} from "../src/persistence/integration-scope";
+import { assessmentCheckpoints } from "../src/persistence/workflow-checkpoints";
 import { createRuntime } from "../src/runtime";
+import { workflowPolicy } from "./fixtures/policy-workflow";
 
 function configured(name: string) {
   const value = process.env[name];
@@ -682,3 +687,217 @@ test("the normal relay and separate worker process assessments end to end", asyn
     expect(await exited).toEqual([0, null]);
   }
 }, 10_000);
+
+test("a worker killed after a DAG provider receipt resumes under a new fence", async () => {
+  const scope = {
+    tenantId: randomUUID(),
+    integrationId: "worker-workflow",
+    demo: null,
+  };
+  const version = "synthetic-workflow-crash";
+  const definition = workflowPolicy();
+  await admin("tenant").insert({
+    id: scope.tenantId,
+    name: "Synthetic workflow tenant",
+  });
+  await admin("assessment_policy_revision").insert({
+    tenant_id: scope.tenantId,
+    version,
+    definition: {
+      ...definition,
+      workflow: { ...definition.workflow, onMissing: "REVIEW" },
+    },
+  });
+  await admin("assessment_policy_active").insert({
+    tenant_id: scope.tenantId,
+    version,
+  });
+  const id = await accept(scope);
+  const dispatch = createDispatch(db);
+  async function publishReserved() {
+    const reservation = await dispatch.reserve(scope);
+    assert(reservation);
+    const [delivery] = await outbox.claim(scope);
+    assert(delivery);
+    const publisher = await broker.createConfirmChannel();
+    try {
+      await createConfirmedPublisher(publisher)(delivery);
+      expect(await outbox.confirm(delivery)).toBe(1);
+    } finally {
+      await publisher.close();
+    }
+    return reservation;
+  }
+
+  const first = await publishReserved();
+  const child = spawn(
+    process.execPath,
+    [
+      "-e",
+      `
+    const { connect } = require("amqplib");
+    const knex = require("knex");
+    const { createAssessmentHandler, assessmentConsumer } = require("./apps/api/dist/assessments/dispatch.js");
+    const { evaluateSnapshot } = require("./apps/api/dist/assessments/evaluation.js");
+    const { parseAssessmentJob } = require("./apps/api/dist/messaging/rabbitmq.js");
+    (async () => {
+      const db = knex({ client: "pg", connection: process.env.ASSESSMENT_WORKER_DATABASE_URL });
+      const channel = await (await connect(process.env.ASSESSMENT_WORKER_RABBITMQ_URL)).createChannel();
+      await channel.consume(assessmentConsumer, async (message) => {
+        const { job, correlationId } = parseAssessmentJob(message);
+        const handle = createAssessmentHandler(db, (snapshot, context) => {
+          const checkpoints = context.checkpoints;
+          return evaluateSnapshot(snapshot, { ...context, checkpoints: {
+            ...checkpoints,
+            async saveProvider(receipt) {
+              await checkpoints.saveProvider(receipt);
+              if (receipt.provider === "bureau") process.kill(process.pid, "SIGKILL");
+            }
+          }});
+        });
+        await handle(job, correlationId);
+        process.exit(2);
+      });
+    })().catch(() => process.exit(1));
+  `,
+    ],
+    { stdio: "ignore", signal: AbortSignal.timeout(6500) },
+  );
+  expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
+  await expectCounts(id, 0);
+  const checkpointRows = () =>
+    admin("assessment_workflow_checkpoint").where("assessment_id", id);
+  expect(await checkpointRows().orderBy("node_id").pluck("node_id")).toEqual([
+    "branch",
+    "device",
+    "input",
+  ]);
+  const receiptRows = () =>
+    admin("assessment_provider_attempt")
+      .where("assessment_id", id)
+      .orderBy(["attempt", "provider"])
+      .select("attempt", "provider", "status");
+  expect(await receiptRows()).toEqual([
+    { attempt: 1, provider: "bureau", status: "OK" },
+    { attempt: 1, provider: "device", status: "OK" },
+  ]);
+
+  const redelivery = await take(assessmentConsumer);
+  expect(redelivery.fields.redelivered).toBe(true);
+  expect(redelivery.properties.messageId).toBe(first.command.messageId);
+  const previousEvaluator = vi.fn(evaluateSnapshot);
+  await createAssessmentHandler(db, previousEvaluator)(
+    first.command,
+    first.correlationId,
+  );
+  channel.ack(redelivery);
+  expect(previousEvaluator).not.toHaveBeenCalled();
+  await vi.waitFor(
+    async () => expect(await dispatch.recoverOne(scope)).toBe(true),
+    {
+      timeout: 4000,
+      interval: 100,
+    },
+  );
+  await vi.waitFor(
+    async () => {
+      const row = await work(id);
+      expect(row.state).toBe("RECEIVED");
+      expect(new Date(row.available_at).getTime()).toBeLessThanOrEqual(
+        Date.now(),
+      );
+    },
+    { timeout: 1000, interval: 50 },
+  );
+  const next = await publishReserved();
+  expect(next.command.messageId).not.toBe(first.command.messageId);
+  const resumed = await take(assessmentConsumer);
+  expect(resumed.properties.messageId).toBe(next.command.messageId);
+  await createAssessmentHandler(db, async (snapshot, context) => {
+    await expect(
+      assessmentCheckpoints(db, scope, id, first.command.messageId, 1).saveNode(
+        "obsolete",
+        { reusable: true, ancestors: [], output: {} },
+      ),
+    ).rejects.toThrow("Workflow checkpoint fence was lost");
+    return evaluateSnapshot(snapshot, context);
+  })(next.command, next.correlationId);
+  channel.ack(resumed);
+
+  expect(await view(scope, id)).toMatchObject({
+    status: "COMPLETED",
+    decision: "APPROVE",
+    decisionVersion: 1,
+  });
+  await expectCounts(id, 1);
+  expect(await receiptRows()).toEqual([
+    { attempt: 1, provider: "bureau", status: "OK" },
+    { attempt: 1, provider: "device", status: "OK" },
+    { attempt: 2, provider: "risk", status: "OK" },
+  ]);
+  expect(
+    await checkpointRows()
+      .where({ node_id: "input" })
+      .select("attempt", "fence"),
+  ).toEqual([{ attempt: 1, fence: first.command.messageId }]);
+  expect(
+    await checkpointRows().where({ node_id: "joined" }).first(),
+  ).toMatchObject({
+    attempt: 2,
+    fence: next.command.messageId,
+    reusable: true,
+  });
+  expect(
+    await withIntegrationTransaction(
+      db,
+      { ...scope, integrationId: "other-integration" },
+      (trx) =>
+        trx("assessment_workflow_checkpoint")
+          .where("assessment_id", id)
+          .select("node_id"),
+    ),
+  ).toEqual([]);
+  expect(
+    await withIntegrationTransaction(db, scopes.b, (trx) =>
+      trx("assessment_workflow_checkpoint")
+        .where("assessment_id", id)
+        .select("node_id"),
+    ),
+  ).toEqual([]);
+
+  const pending = await store.create(scope, randomUUID(), {
+    ...request(),
+    context: { deviceRef: "synthetic-device-blocked" },
+  });
+  await publishReserved();
+  const rejectedBranch = await take(assessmentConsumer);
+  const { job, correlationId } = parseAssessmentJob(rejectedBranch);
+  await createAssessmentHandler(db)(job, correlationId);
+  channel.ack(rejectedBranch);
+  expect(await view(scope, pending.assessmentId)).toMatchObject({
+    status: "AWAITING_REVIEW",
+    decision: "REVIEW",
+  });
+  expect(
+    await admin("assessment_result")
+      .where("assessment_id", pending.assessmentId)
+      .first(),
+  ).toMatchObject({
+    score: 30,
+    explanation: {
+      missing: ["features.bureauScore"],
+      scoreSource: "missing-signal-review-floor",
+    },
+  });
+  expect(
+    await admin("review_case")
+      .where("assessment_id", pending.assessmentId)
+      .first(),
+  ).toMatchObject({ priority: 30 });
+  expect(
+    await admin("assessment_provider_attempt")
+      .where("assessment_id", pending.assessmentId)
+      .orderBy("provider")
+      .pluck("provider"),
+  ).toEqual(["device", "risk"]);
+}, 11_000);

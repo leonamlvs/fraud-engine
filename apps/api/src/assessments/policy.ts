@@ -1,4 +1,5 @@
 import { isIdentifier, isRecord } from "./input";
+import { closed, parseWorkflow, type Workflow } from "./workflow-definition";
 
 const signalNames = [
   "features.ordersLastHour",
@@ -6,12 +7,12 @@ const signalNames = [
   "features.bureauScore",
   "features.riskScore",
 ] as const;
-type Signal = (typeof signalNames)[number];
-type Signals = Readonly<Partial<Record<Signal, number | null>>>;
+export type Signal = (typeof signalNames)[number];
+export type Signals = Readonly<Partial<Record<Signal, number | null>>>;
 type Truth = boolean | null;
 const actions = ["APPROVE", "REVIEW", "DECLINE"] as const;
-type Action = (typeof actions)[number];
-type Predicate =
+export type Action = (typeof actions)[number];
+export type Predicate =
   | { op: "eq" | "gt" | "gte"; field: Signal; value: number }
   | { op: "in"; field: Signal; values: number[] }
   | { op: "exists"; field: Signal }
@@ -24,10 +25,11 @@ type Rule = {
   action?: Action;
   reason: string;
 };
-type Policy = {
+export type Policy = {
   thresholds: { review: number; decline: number };
   requiredSignals: Signal[];
   rules: Rule[];
+  workflow?: Workflow;
 };
 
 export const policyDefinitionBytes = 256 * 1024;
@@ -35,20 +37,6 @@ const maxRules = 64;
 const maxDepth = 16;
 const maxChildren = 32;
 const maxOperations = 1024;
-
-function closed(
-  value: unknown,
-  required: string[],
-  optional: string[] = [],
-): value is Record<string, unknown> {
-  return (
-    isRecord(value) &&
-    required.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every(
-      (key) => required.includes(key) || optional.includes(key),
-    )
-  );
-}
 
 export function isSignal(value: unknown): value is Signal {
   return signalNames.some((field) => field === value);
@@ -134,7 +122,7 @@ function invalidPolicy(): never {
 
 export function parsePolicy(value: unknown): Policy {
   if (
-    !closed(value, ["thresholds", "requiredSignals", "rules"]) ||
+    !closed(value, ["thresholds", "requiredSignals", "rules"], ["workflow"]) ||
     !closed(value.thresholds, ["review", "decline"]) ||
     !integer(value.thresholds.review, 1, 99) ||
     !integer(value.thresholds.decline, value.thresholds.review + 1, 100) ||
@@ -147,13 +135,14 @@ export function parsePolicy(value: unknown): Policy {
     value.rules.length > maxRules
   )
     invalidPolicy();
-  const ids = new Set<string>();
+  const ruleCosts = new Map<string, number>();
   const budget = { remaining: maxOperations };
   const rules = Array.from(value.rules, (rule: unknown): Rule => {
+    const before = budget.remaining;
     if (
       !closed(rule, ["id", "when", "reason"], ["score", "action"]) ||
       !isIdentifier(rule.id) ||
-      ids.has(rule.id) ||
+      ruleCosts.has(rule.id) ||
       !predicate(rule.when, 1, budget) ||
       !isIdentifier(rule.reason)
     )
@@ -170,7 +159,7 @@ export function parsePolicy(value: unknown): Policy {
       (hasAction && action === undefined)
     )
       invalidPolicy();
-    ids.add(rule.id);
+    ruleCosts.set(rule.id, before - budget.remaining);
     return {
       id: rule.id,
       when: rule.when,
@@ -179,6 +168,15 @@ export function parsePolicy(value: unknown): Policy {
       ...(action === undefined ? {} : { action }),
     };
   });
+  const workflowBudget = { remaining: maxOperations };
+  const workflow = Object.hasOwn(value, "workflow")
+    ? parseWorkflow(
+        value.workflow,
+        ruleCosts,
+        workflowBudget,
+        (value): value is Predicate => predicate(value, 1, workflowBudget),
+      )
+    : undefined;
   const policy = {
     thresholds: {
       review: value.thresholds.review,
@@ -186,13 +184,14 @@ export function parsePolicy(value: unknown): Policy {
     },
     requiredSignals: value.requiredSignals,
     rules,
+    ...(workflow ? { workflow } : {}),
   };
   if (Buffer.byteLength(JSON.stringify(policy)) > policyDefinitionBytes)
     invalidPolicy();
   return policy;
 }
 
-function matches(condition: Predicate, signals: Signals): Truth {
+export function matches(condition: Predicate, signals: Signals): Truth {
   switch (condition.op) {
     case "exists":
       return signals[condition.field] != null;
@@ -232,15 +231,12 @@ function matches(condition: Predicate, signals: Signals): Truth {
   }
 }
 
-export function evaluate(policy: Policy, signals: Signals) {
-  const missing = policy.requiredSignals.filter(
-    (name) => signals[name] == null,
-  );
-  if (missing.length)
-    return { decision: null, score: null, reasons: [], missing };
-  const rules = policy.rules.filter(
-    ({ when }) => matches(when, signals) === true,
-  );
+export function decisionFor(
+  policy: Policy,
+  rules: readonly Rule[],
+  missing: Signal[],
+  proposals: readonly Action[] = [],
+) {
   const score = Math.max(
     0,
     Math.min(
@@ -254,19 +250,36 @@ export function evaluate(policy: Policy, signals: Signals) {
       : score >= policy.thresholds.review
         ? 1
         : 0;
+  const highestProposal = proposals.reduce(
+    (highest, action) => Math.max(highest, actions.indexOf(action)),
+    threshold,
+  );
   const severity = rules.reduce(
     (highest, rule) =>
       rule.action === undefined
         ? highest
         : Math.max(highest, actions.indexOf(rule.action)),
-    threshold,
+    highestProposal,
   );
   return {
     decision: actions[severity] ?? "DECLINE",
     score,
     reasons: rules
       .map(({ id, reason }) => ({ id, reason }))
-      .sort((a, b) => (a.id < b.id ? -1 : 1)),
+      .sort((a, b) => (a.id < b.id ? -1 : Number(a.id > b.id))),
     missing,
   };
+}
+
+export function evaluate(policy: Policy, signals: Signals) {
+  const missing = policy.requiredSignals.filter(
+    (name) => signals[name] == null,
+  );
+  if (missing.length)
+    return { decision: null, score: null, reasons: [], missing };
+  return decisionFor(
+    policy,
+    policy.rules.filter(({ when }) => matches(when, signals) === true),
+    missing,
+  );
 }

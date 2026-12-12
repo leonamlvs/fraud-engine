@@ -27,6 +27,7 @@ import {
 import { AssessmentProblem } from "./input";
 import { parsePolicy } from "./policy";
 import { providerPipelineVersion } from "./policy-v2";
+import { workflowPipelineVersion } from "./workflow-definition";
 import {
   defaultProviderConcurrency,
   type ProviderConcurrency,
@@ -236,7 +237,9 @@ export function createAssessmentStore(
             payload,
             policy_version: policy.version,
             policy_definition: definition,
-            pipeline_version: providerPipelineVersion,
+            pipeline_version: definition.workflow
+              ? workflowPipelineVersion
+              : providerPipelineVersion,
             provider_concurrency: concurrency,
             orders_last_hour: ordersLastHour,
             traceparent,

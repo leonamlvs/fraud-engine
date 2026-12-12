@@ -14,10 +14,15 @@ import knex, { type Knex } from "knex";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createApp } from "../src/app";
 import { demoTenants } from "../src/assessments/policy-v1";
-import { providerPolicy } from "../src/assessments/policy-v2";
+import {
+  providerPipelineVersion,
+  providerPolicy,
+} from "../src/assessments/policy-v2";
+import { workflowPipelineVersion } from "../src/assessments/workflow-definition";
 import type { ValidatedAssessment } from "../src/persistence/assessment-acceptance";
 import { withTenantTransaction } from "../src/persistence/tenant-context";
 import { createRuntime } from "../src/runtime";
+import { workflowPolicy } from "./fixtures/policy-workflow";
 
 const port = Number(process.env.GOVERNANCE_PORT ?? "53402");
 const origin = "http://127.0.0.1:" + port;
@@ -62,6 +67,33 @@ function candidate(review: number) {
   return {
     ...providerPolicy.definition,
     thresholds: { review, decline: 70 },
+    workflow: {
+      version: 1,
+      nodes: [
+        { id: "input", type: "normalize", next: ["signals"] },
+        {
+          id: "signals",
+          type: "enrich",
+          fields: [
+            "features.deviceScore",
+            "features.bureauScore",
+            "features.riskScore",
+          ],
+          next: ["rules"],
+        },
+        {
+          id: "rules",
+          type: "rules",
+          ruleIds: [
+            ...providerPolicy.definition.rules.map(({ id }) => id),
+            "governance-risk-check",
+          ],
+          next: ["score"],
+        },
+        { id: "score", type: "score", next: ["decision"] },
+        { id: "decision", type: "decision" },
+      ],
+    },
     rules: [
       ...providerPolicy.definition.rules,
       {
@@ -306,6 +338,9 @@ test("Keycloak operators propose, approve and activate policies with a permanent
     before: 30,
     after: 25,
   });
+  expect(edited.diff).toContainEqual(
+    expect.objectContaining({ path: "/workflow" }),
+  );
   await action(
     author,
     first,
@@ -459,13 +494,23 @@ test("Keycloak operators propose, approve and activate policies with a permanent
     [acceptedBefore.assessmentId, acceptedAfter.assessmentId],
   );
   expect(
-    snapshots.find((row) => row.assessment_id === acceptedBefore.assessmentId)
-      ?.policy_version,
-  ).toBe(initial.version);
+    snapshots.find((row) => row.assessment_id === acceptedBefore.assessmentId),
+  ).toMatchObject({
+    policy_version: initial.version,
+    pipeline_version: providerPipelineVersion,
+  });
   expect(
-    snapshots.find((row) => row.assessment_id === acceptedAfter.assessmentId)
-      ?.policy_version,
-  ).toBe(current.version);
+    snapshots.find((row) => row.assessment_id === acceptedAfter.assessmentId),
+  ).toMatchObject({
+    policy_version: current.version,
+    pipeline_version: workflowPipelineVersion,
+  });
+  expect(
+    await admin("assessment_workflow_checkpoint")
+      .where("assessment_id", acceptedAfter.assessmentId)
+      .orderBy("node_id")
+      .pluck("node_id"),
+  ).toEqual(["decision", "input", "rules", "score", "signals"]);
 
   const rollback = await send(
     author,
@@ -550,17 +595,26 @@ test("the simulator compares immutable policies in the browser, enforces tenant 
     login("synthetic-user", "KEYCLOAK_SYNTHETIC_PASSWORD", 403),
   ]);
   const privateVersion = "simulation-tenant-b-" + randomUUID();
-  await admin("assessment_policy_revision").insert({
-    tenant_id: demoTenants.b,
-    version: privateVersion,
-    definition: providerPolicy.definition,
-  });
+  const graphVersion = "simulation-graph-" + randomUUID();
+  await admin("assessment_policy_revision").insert([
+    {
+      tenant_id: demoTenants.b,
+      version: privateVersion,
+      definition: providerPolicy.definition,
+    },
+    {
+      tenant_id: demoTenants.a,
+      version: graphVersion,
+      definition: workflowPolicy(),
+    },
+  ]);
   const operationalTables = [
     "assessment_acceptance",
     "assessment_snapshot",
     "assessment_execution",
     "assessment_result",
     "assessment_provider_attempt",
+    "assessment_workflow_checkpoint",
     "assessment_tenant_load",
     "velocity_occurrence",
     "assessment_policy_active",
@@ -743,5 +797,8 @@ test("the simulator compares immutable policies in the browser, enforces tenant 
       .where({ tenant_id: demoTenants.a })
       .first("used"),
   ).toEqual({ used: 1 });
+  const graph = await post(author, { ...simulation, aVersion: graphVersion });
+  expect(graph.status()).toBe(201);
+  expect((await graph.json()).result.a.errors).toBeGreaterThan(0);
   expect(await snapshot()).toEqual(before);
 }, 45_000);
