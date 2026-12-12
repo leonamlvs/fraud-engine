@@ -19,6 +19,21 @@ function sessionKey(value: string) {
   return value.toLowerCase();
 }
 
+function requireSuccess(status: number) {
+  if (status !== 200)
+    throw new AssessmentProblem(
+      status,
+      (
+        {
+          403: "DEMO_AUTHORIZATION_FAILED",
+          404: "DEMO_SESSION_NOT_FOUND",
+          409: "DEMO_RESET_CONFLICT",
+          410: "DEMO_SESSION_EXPIRED",
+        } as Record<number, string>
+      )[status] ?? "DEMO_UNAVAILABLE",
+    );
+}
+
 export function createCoordinatedDemo(
   db: Knex,
   authorize: AuthorizeService,
@@ -43,6 +58,21 @@ export function createCoordinatedDemo(
 
   return {
     assessments,
+    async expire(headers: IncomingHttpHeaders, rawSession: string) {
+      const { tenantId, owner } = await identity(headers);
+      const sessionId = sessionKey(rawSession);
+      const status = await withTenantTransaction(db, tenantId, async (trx) => {
+        const {
+          rows: [result],
+        } = await trx.raw<{ rows: [{ status: number }] }>(
+          "SELECT public.expire_coordinated_demo_session(?, ?, ?) AS status",
+          [tenantId, sessionId, owner],
+        );
+        return result.status;
+      });
+      requireSuccess(status);
+      return { sessionId, state: "EXPIRED" };
+    },
     async phase(
       headers: IncomingHttpHeaders,
       rawSession: string,
@@ -89,18 +119,7 @@ export function createCoordinatedDemo(
         if (isRecord(error) && error.code === "P0004") return 410;
         throw error;
       });
-      if (status !== 200)
-        throw new AssessmentProblem(
-          status,
-          (
-            {
-              403: "DEMO_AUTHORIZATION_FAILED",
-              404: "DEMO_SESSION_NOT_FOUND",
-              409: "DEMO_RESET_CONFLICT",
-              410: "DEMO_SESSION_EXPIRED",
-            } as Record<number, string>
-          )[status] ?? "DEMO_UNAVAILABLE",
-        );
+      requireSuccess(status);
       return { sessionId, resetId: resetId.toLowerCase(), generation, phase };
     },
     async scope(
