@@ -333,6 +333,16 @@ class CoordinatedDemoController {
     return this.dependencies.coordinatedDemo;
   }
 
+  @Post("expire")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  expire(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+  ) {
+    return this.demo().expire(headers, sessionId);
+  }
+
   @Post("reset/:phase")
   @HttpCode(200)
   @Header("Cache-Control", "no-store")

@@ -198,6 +198,46 @@ test("same session IDs across tenants stay independent and unavailable sessions 
   ).toEqual(expect.arrayContaining([tenantA, tenantB]));
 });
 
+test("coordinated expiry is restricted to the authorized tenant and owner", async () => {
+  const a = await register(tenantA);
+  const b = await register(tenantB, { sessionId: a.sessionId });
+  const command =
+    "SELECT public.expire_coordinated_demo_session(?, ?, ?) AS status";
+  const owner = "a".repeat(64);
+  const sessions = () =>
+    admin("public.demo_session_local").where("session_id", a.sessionId);
+  await sessions().update({ coordinator_hash: owner });
+  const expire = async (context: string, target: string, principal = owner) =>
+    (
+      await withTenantTransaction(runtime, context, (trx) =>
+        trx.raw(command, [target, a.sessionId, principal]),
+      )
+    ).rows[0].status;
+
+  expect(await expire(tenantB, tenantA)).toBe(403);
+  expect(await expire(tenantA, tenantA, "b".repeat(64))).toBe(404);
+  expect(
+    (await runtime.raw(command, [tenantA, a.sessionId, owner])).rows,
+  ).toEqual([{ status: 403 }]);
+  expect(await sessions().pluck("state")).toEqual(["READY", "READY"]);
+  expect(await expire(tenantA, tenantA)).toBe(200);
+  expect(await expire(tenantA, tenantA)).toBe(200);
+  await expect(
+    withReadyDemoGeneration(runtime, a, async () => true),
+  ).rejects.toBeInstanceOf(DemoGenerationUnavailable);
+  await expect(
+    withReadyDemoGeneration(runtime, b, async () => true),
+  ).resolves.toBe(true);
+  expect(
+    await sessions()
+      .where("tenant_id", tenantA)
+      .first("state", "current_generation"),
+  ).toEqual({
+    state: "EXPIRED",
+    current_generation: "1",
+  });
+});
+
 test("a request waiting behind a fence cannot write after the generation advances", async () => {
   const scope = await register(tenantA);
   const independent = await register(tenantB, { sessionId: scope.sessionId });
