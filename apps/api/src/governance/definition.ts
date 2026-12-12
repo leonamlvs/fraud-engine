@@ -5,7 +5,12 @@ import {
   isIdentifier,
   isRecord,
 } from "../assessments/input";
-import { evaluate, isSignal, parsePolicy } from "../assessments/policy";
+import {
+  evaluate,
+  isSignal,
+  isSignalValue,
+  parsePolicy,
+} from "../assessments/policy";
 
 export function policyDefinition(value: unknown) {
   try {
@@ -83,14 +88,7 @@ export function proof(policy: PolicyDefinition, cases: unknown) {
       throw invalid();
     const signals: Record<string, number | null> = {};
     for (const [key, value] of Object.entries(entry.signals)) {
-      if (
-        !isSignal(key) ||
-        (value !== null &&
-          (typeof value !== "number" ||
-            !Number.isSafeInteger(value) ||
-            value < 0 ||
-            (key !== "features.ordersLastHour" && value > 100)))
-      )
+      if (!isSignal(key) || (value !== null && !isSignalValue(key, value)))
         throw invalid();
       signals[key] = value;
     }

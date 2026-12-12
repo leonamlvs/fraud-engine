@@ -22,7 +22,13 @@ import {
 import { BaseExceptionFilter, NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import type { Tracer } from "@opentelemetry/api";
-import type { Request, Response, NextFunction } from "express";
+import {
+  json,
+  urlencoded,
+  type Request,
+  type Response,
+  type NextFunction,
+} from "express";
 import type { Logger } from "pino";
 import { serviceContext, type AuthorizeService } from "./service-auth";
 import { requestTelemetry } from "./telemetry";
@@ -53,6 +59,7 @@ import type { FeedbackStore } from "./feedback/store";
 import type { AssessmentStore } from "./assessments/store";
 import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptance";
 import { DemoGenerationUnavailable } from "./persistence/demo-session";
+import { policyDefinitionBytes } from "./assessments/policy";
 import type { createCoordinatedDemo } from "./demo/coordinated";
 
 export interface AppDependencies {
@@ -622,7 +629,7 @@ export async function createApp(
       module: HealthModule,
       providers: [{ provide: APP_DEPENDENCIES, useValue: dependencies }],
     },
-    { logger: false, abortOnError: false },
+    { logger: false, abortOnError: false, bodyParser: false },
   );
   app.use(requestTelemetry(dependencies.tracer, dependencies.logger));
   if (dependencies.operator) app.use("/admin", dependencies.operator.router);
@@ -633,7 +640,20 @@ export async function createApp(
       next();
     },
   );
-  app.useBodyParser("json", { limit: "16kb", inflate: false });
+  const parseJson = json({ limit: "16kb", inflate: false });
+  const parsePolicyJson = json({
+    limit: policyDefinitionBytes + 4096,
+    inflate: false,
+  });
+  app.use((request: Request, response: Response, next: NextFunction) => {
+    const policyWrite =
+      request.method === "POST" &&
+      /^\/v1\/admin\/policies\/changes(?:\/[^/]+\/actions)?\/?$/i.test(
+        request.path,
+      );
+    return (policyWrite ? parsePolicyJson : parseJson)(request, response, next);
+  });
+  app.use(urlencoded({ extended: true }));
   const base = new BaseExceptionFilter(app.getHttpAdapter());
   app.useGlobalFilters({
     catch(error: unknown, host: ArgumentsHost) {

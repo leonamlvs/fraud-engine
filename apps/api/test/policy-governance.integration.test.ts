@@ -66,7 +66,30 @@ function candidate(review: number) {
       ...providerPolicy.definition.rules,
       {
         id: "governance-risk-check",
-        when: { op: "gte", field: "features.riskScore", value: 0 },
+        when: {
+          op: "all",
+          args: [
+            { op: "exists", field: "features.riskScore" },
+            {
+              op: "any",
+              args: [
+                { op: "eq", field: "features.riskScore", value: 0 },
+                { op: "gt", field: "features.riskScore", value: 0 },
+              ],
+            },
+            {
+              op: "not",
+              arg: {
+                op: "in",
+                field: "features.ordersLastHour",
+                values: Array.from(
+                  { length: 970 },
+                  (_, index) => Number.MAX_SAFE_INTEGER - index,
+                ),
+              },
+            },
+          ],
+        },
         score: 90,
         action: "DECLINE",
         reason: "SYNTHETIC_GOVERNANCE",
@@ -225,7 +248,10 @@ test("Keycloak operators propose, approve and activate policies with a permanent
   ).toBe(404);
   const initial = (await get(author)).active;
   expect(initial.version).toBe(providerPolicy.version);
-  await send(
+  expect(Buffer.byteLength(JSON.stringify(candidate(25)))).toBeGreaterThan(
+    16 * 1024,
+  );
+  const invalidPolicy = await send(
     author,
     "/changes",
     {
@@ -236,6 +262,19 @@ test("Keycloak operators propose, approve and activate policies with a permanent
     },
     400,
   );
+  expect(invalidPolicy.code).toBe("INVALID_POLICY");
+  const oversized = await send(
+    author,
+    "/changes",
+    {
+      kind: "PUBLISH",
+      baseActivationId: initial.activationId,
+      definition: { ...candidate(25), padding: "x".repeat(260 * 1024) },
+      justification: reason,
+    },
+    413,
+  );
+  expect(oversized.code).toBe("PAYLOAD_TOO_LARGE");
 
   const draftButton = author.getByRole("button", {
     name: "Nova proposta",

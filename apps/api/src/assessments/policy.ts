@@ -12,14 +12,16 @@ type Truth = boolean | null;
 const actions = ["APPROVE", "REVIEW", "DECLINE"] as const;
 type Action = (typeof actions)[number];
 type Predicate =
-  | { op: "gte"; field: Signal; value: number }
+  | { op: "eq" | "gt" | "gte"; field: Signal; value: number }
+  | { op: "in"; field: Signal; values: number[] }
+  | { op: "exists"; field: Signal }
   | { op: "not"; arg: Predicate }
   | { op: "all" | "any"; args: Predicate[] };
 type Rule = {
   id: string;
   when: Predicate;
-  score: number;
-  action: Action;
+  score?: number;
+  action?: Action;
   reason: string;
 };
 type Policy = {
@@ -28,14 +30,23 @@ type Policy = {
   rules: Rule[];
 };
 
+export const policyDefinitionBytes = 256 * 1024;
+const maxRules = 64;
+const maxDepth = 16;
+const maxChildren = 32;
+const maxOperations = 1024;
+
 function closed(
   value: unknown,
-  keys: string[],
+  required: string[],
+  optional: string[] = [],
 ): value is Record<string, unknown> {
   return (
     isRecord(value) &&
-    Object.keys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(value, key))
+    required.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every(
+      (key) => required.includes(key) || optional.includes(key),
+    )
   );
 }
 
@@ -52,38 +63,69 @@ function integer(value: unknown, min: number, max: number): value is number {
   );
 }
 
+export function isSignalValue(field: Signal, value: unknown): value is number {
+  return integer(
+    value,
+    0,
+    field === "features.ordersLastHour" ? Number.MAX_SAFE_INTEGER : 100,
+  );
+}
+
 function predicate(
   value: unknown,
   depth: number,
   budget: { remaining: number },
 ): value is Predicate {
-  if (depth > 4 || --budget.remaining < 0 || !isRecord(value)) return false;
-  if (value.op === "gte") {
-    return (
-      closed(value, ["op", "field", "value"]) &&
-      isSignal(value.field) &&
-      integer(
-        value.value,
-        0,
-        value.field === "features.ordersLastHour"
-          ? Number.MAX_SAFE_INTEGER
-          : 100,
+  if (depth > maxDepth || --budget.remaining < 0 || !isRecord(value))
+    return false;
+  switch (value.op) {
+    case "eq":
+    case "gt":
+    case "gte":
+      return (
+        closed(value, ["op", "field", "value"]) &&
+        isSignal(value.field) &&
+        isSignalValue(value.field, value.value)
+      );
+    case "exists":
+      return closed(value, ["op", "field"]) && isSignal(value.field);
+    case "in": {
+      const { field, values } = value;
+      if (
+        !closed(value, ["op", "field", "values"]) ||
+        !isSignal(field) ||
+        !Array.isArray(values) ||
+        values.length < 1
       )
-    );
+        return false;
+      // Each list entry can require a comparison in addition to visiting the predicate.
+      budget.remaining -= values.length;
+      if (budget.remaining < 0) return false;
+      for (const entry of values) {
+        if (!isSignalValue(field, entry)) return false;
+      }
+      return true;
+    }
+    case "not":
+      return (
+        closed(value, ["op", "arg"]) && predicate(value.arg, depth + 1, budget)
+      );
+    case "all":
+    case "any":
+      if (
+        !closed(value, ["op", "args"]) ||
+        !Array.isArray(value.args) ||
+        value.args.length < 2 ||
+        value.args.length > maxChildren
+      )
+        return false;
+      for (const entry of value.args) {
+        if (!predicate(entry, depth + 1, budget)) return false;
+      }
+      return true;
+    default:
+      return false;
   }
-  if (value.op === "not") {
-    return (
-      closed(value, ["op", "arg"]) && predicate(value.arg, depth + 1, budget)
-    );
-  }
-  return (
-    (value.op === "all" || value.op === "any") &&
-    closed(value, ["op", "args"]) &&
-    Array.isArray(value.args) &&
-    value.args.length >= 2 &&
-    value.args.length <= 4 &&
-    value.args.every((entry: unknown) => predicate(entry, depth + 1, budget))
-  );
 }
 
 function invalidPolicy(): never {
@@ -102,32 +144,42 @@ export function parsePolicy(value: unknown): Policy {
     new Set(value.requiredSignals).size !== value.requiredSignals.length ||
     !Array.isArray(value.rules) ||
     value.rules.length < 1 ||
-    value.rules.length > 8
+    value.rules.length > maxRules
   )
     invalidPolicy();
   const ids = new Set<string>();
-  const budget = { remaining: 32 };
-  const rules = value.rules.map((rule: unknown): Rule => {
+  const budget = { remaining: maxOperations };
+  const rules = Array.from(value.rules, (rule: unknown): Rule => {
     if (
-      !closed(rule, ["id", "when", "score", "action", "reason"]) ||
+      !closed(rule, ["id", "when", "reason"], ["score", "action"]) ||
       !isIdentifier(rule.id) ||
       ids.has(rule.id) ||
       !predicate(rule.when, 1, budget) ||
-      !integer(rule.score, -100, 100) ||
-      !actions.some((action) => action === rule.action) ||
       !isIdentifier(rule.reason)
+    )
+      invalidPolicy();
+    const hasScore = Object.hasOwn(rule, "score");
+    const hasAction = Object.hasOwn(rule, "action");
+    const score = hasScore ? rule.score : undefined;
+    const action = hasAction
+      ? actions.find((action) => action === rule.action)
+      : undefined;
+    if (
+      (!hasScore && !hasAction) ||
+      (hasScore && !integer(score, -100, 100)) ||
+      (hasAction && action === undefined)
     )
       invalidPolicy();
     ids.add(rule.id);
     return {
       id: rule.id,
       when: rule.when,
-      score: rule.score,
-      action: rule.action as Action,
       reason: rule.reason,
+      ...(typeof score === "number" ? { score } : {}),
+      ...(action === undefined ? {} : { action }),
     };
   });
-  return {
+  const policy = {
     thresholds: {
       review: value.thresholds.review,
       decline: value.thresholds.decline,
@@ -135,13 +187,27 @@ export function parsePolicy(value: unknown): Policy {
     requiredSignals: value.requiredSignals,
     rules,
   };
+  if (Buffer.byteLength(JSON.stringify(policy)) > policyDefinitionBytes)
+    invalidPolicy();
+  return policy;
 }
 
 function matches(condition: Predicate, signals: Signals): Truth {
   switch (condition.op) {
+    case "exists":
+      return signals[condition.field] != null;
+    case "in": {
+      const signal = signals[condition.field];
+      return signal == null ? null : condition.values.includes(signal);
+    }
+    case "eq":
+    case "gt":
     case "gte": {
       const signal = signals[condition.field];
-      return signal == null ? null : signal >= condition.value;
+      if (signal == null) return null;
+      if (condition.op === "eq") return signal === condition.value;
+      if (condition.op === "gt") return signal > condition.value;
+      return signal >= condition.value;
     }
     case "not": {
       const result = matches(condition.arg, signals);
@@ -179,7 +245,7 @@ export function evaluate(policy: Policy, signals: Signals) {
     0,
     Math.min(
       100,
-      rules.reduce((sum, rule) => sum + rule.score, 0),
+      rules.reduce((sum, rule) => sum + (rule.score ?? 0), 0),
     ),
   );
   const threshold =
@@ -189,7 +255,10 @@ export function evaluate(policy: Policy, signals: Signals) {
         ? 1
         : 0;
   const severity = rules.reduce(
-    (highest, rule) => Math.max(highest, actions.indexOf(rule.action)),
+    (highest, rule) =>
+      rule.action === undefined
+        ? highest
+        : Math.max(highest, actions.indexOf(rule.action)),
     threshold,
   );
   return {
