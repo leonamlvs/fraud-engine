@@ -62,6 +62,15 @@ async function backend(db: Knex) {
   return result.rows[0];
 }
 
+test("malformed tenant IDs are rejected before a tenant transaction begins", async () => {
+  await expect(
+    withTenantTransaction(runtime, "synthetic-invalid-tenant", async () => {
+      throw new Error("Unexpected database work");
+    }),
+  ).rejects.toThrow("Invalid tenant scope");
+  expect((await backend(runtime))?.scope).toBeNull();
+});
+
 test("the migrated table enforces RLS for a non-owner runtime login", async () => {
   await expect(
     admin("knex_migrations").where("name", "001_tenant.js"),
