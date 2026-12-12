@@ -1,13 +1,15 @@
-import { evaluate, parsePolicy } from "../assessments/policy";
+import { parsePolicy } from "../assessments/policy";
+import { evaluateFixture } from "../assessments/workflow";
 import { createSyntheticDataset } from "./dataset";
 
 type Revision = Readonly<{ version: string; definition: unknown }>;
-type Outcome = ReturnType<typeof evaluate>;
+type Outcome = ReturnType<typeof evaluateFixture>;
 type Label = ReturnType<typeof createSyntheticDataset>["labels"][number];
 
 function tally() {
   return {
     counts: { APPROVE: 0, REVIEW: 0, DECLINE: 0 },
+    errors: 0,
     confusionMatrix: { tp: 0, fp: 0, tn: 0, fn: 0 },
     scoreDistribution: Array.from({ length: 10 }, (_, index) => ({
       from: index * 10,
@@ -24,8 +26,10 @@ function record(
   { decision, score, reasons }: Outcome,
   label: Label,
 ) {
-  if (decision === null || score === null)
-    throw new Error("Synthetic dataset lacks a required policy signal");
+  if (decision === null || score === null) {
+    result.errors++;
+    return;
+  }
   result.scoreDistribution[Math.min(9, Math.floor(score / 10))]![label]++;
   for (const { id, reason } of reasons) {
     const existing = result.reasons.get(id);
@@ -56,6 +60,7 @@ function summarize(
   return {
     version,
     counts: result.counts,
+    ...(result.errors ? { errors: result.errors } : {}),
     confusionMatrix: result.confusionMatrix,
     scoreDistribution: result.scoreDistribution,
     reasons: Array.from(result.reasons.values()).sort((a, b) =>
@@ -84,8 +89,8 @@ export function compareSyntheticPolicies(
   const resultB = tally();
 
   for (const [index, signals] of dataset.inputs.entries()) {
-    const outcomeA = evaluate(policyA, signals);
-    const outcomeB = evaluate(policyB, signals);
+    const outcomeA = evaluateFixture(policyA, signals);
+    const outcomeB = evaluateFixture(policyB, signals);
     const label = dataset.labels[index]!;
     record(resultA, outcomeA, label);
     record(resultB, outcomeB, label);

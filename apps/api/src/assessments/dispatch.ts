@@ -25,10 +25,20 @@ import {
   type Outcome,
   type Snapshot,
 } from "./store";
-import { evaluateSnapshot, type Evaluation } from "./evaluation";
+import {
+  evaluateSnapshot,
+  type Evaluation,
+  type EvaluationContext,
+} from "./evaluation";
 import type { ProviderAttempt, ProviderContext } from "./providers";
 import { createProviderCircuit } from "./provider-circuit";
 import { DemoGenerationUnavailable } from "../persistence/demo-session";
+import {
+  assessmentCheckpoints,
+  providerAttemptRow,
+  providerAttemptTable,
+} from "../persistence/workflow-checkpoints";
+import { workflowPipelineVersion } from "./workflow-definition";
 
 export const assessmentConsumer = "fe.assessment.worker.v1";
 export type AssessmentCommand = {
@@ -312,7 +322,7 @@ function rotate<T>(items: T[], last?: string, key = (item: T) => String(item)) {
 
 type Evaluator = (
   snapshot: Snapshot,
-  context: ProviderContext,
+  context: EvaluationContext,
 ) => Evaluation | Promise<Evaluation>;
 
 async function evaluateWithin(
@@ -322,6 +332,7 @@ async function evaluateWithin(
   attempt: number,
   canStart: ProviderContext["canStart"],
   providerPermit: ProviderContext["providerPermit"],
+  checkpoints: EvaluationContext["checkpoints"],
 ) {
   const signal = AbortSignal.timeout(budget);
   const context = {
@@ -330,6 +341,7 @@ async function evaluateWithin(
     attempt,
     canStart,
     providerPermit,
+    checkpoints,
   };
   const result = await Promise.race([
     Promise.resolve().then(() => evaluator(snapshot, context)),
@@ -399,6 +411,8 @@ export function createAssessmentHandler(
       return { budget, snapshot, attempt: row.attempts };
     });
     if (!started) return;
+    const workflow =
+      started.snapshot.pipeline_version === workflowPipelineVersion;
 
     let outcome: Outcome;
     let delay: number | undefined;
@@ -440,6 +454,15 @@ export function createAssessmentHandler(
             ],
             provider,
           ),
+        workflow
+          ? assessmentCheckpoints(
+              db,
+              scope,
+              job.assessmentId,
+              job.messageId,
+              started.attempt,
+            )
+          : undefined,
       );
       outcome = evaluated.outcome;
       providers = evaluated.providers;
@@ -490,21 +513,16 @@ export function createAssessmentHandler(
             confirmed_at: trx.fn.now(),
             relay_token: null,
           });
-        if (providers.length) {
-          await trx("public.assessment_provider_attempt").insert(
-            providers.map((provider) => ({
-              ...identity,
-              assessment_id: job.assessmentId,
-              attempt: row.attempts,
-              provider: provider.provider,
-              provider_version: provider.version,
-              status: provider.status,
-              score: provider.value,
-              elapsed_ms: provider.elapsedMs,
-              retry_after_ms: provider.retryAfterMs,
-              circuit_open: provider.circuitRetryAfterMs !== undefined,
-              cost_units: Number(provider.circuitRetryAfterMs === undefined),
-            })),
+        if (!workflow && providers.length) {
+          await trx(providerAttemptTable).insert(
+            providers.map((provider) =>
+              providerAttemptRow(
+                identity,
+                job.assessmentId,
+                row.attempts,
+                provider,
+              ),
+            ),
           );
         }
         if (delay !== undefined) {

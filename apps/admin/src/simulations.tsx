@@ -32,6 +32,7 @@ const metricLabels = {
 type Bin = { from: number; to: number; FRAUD: number; LEGITIMATE: number };
 type PolicyResult = Revision & {
   counts: { APPROVE: number; REVIEW: number; DECLINE: number };
+  errors?: number;
   confusionMatrix: { tp: number; fp: number; tn: number; fn: number };
   metrics: Record<keyof typeof metricLabels, Rate>;
   scoreDistribution: Bin[];
@@ -325,6 +326,12 @@ function Results({
             <dd>{integer.format(count)}</dd>
           </div>
         ))}
+        {result.errors ? (
+          <div>
+            <dt>ERROR</dt>
+            <dd>{integer.format(result.errors)}</dd>
+          </div>
+        ) : null}
       </dl>
       <table className="simulation-table">
         <caption>{pt ? "Matriz de confusão" : "Confusion matrix"}</caption>

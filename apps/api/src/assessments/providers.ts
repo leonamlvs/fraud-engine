@@ -194,20 +194,35 @@ export async function enrich(
   input: ValidatedAssessment,
   concurrency: ProviderConcurrency,
   context: ProviderContext,
+  selection?: {
+    fields: readonly Provider["field"][];
+    save: (attempt: ProviderAttempt) => Promise<void>;
+  },
 ) {
   const results: ProviderAttempt[] = [];
+  const selected = selection
+    ? providers.filter(({ field }) => selection.fields.includes(field))
+    : providers;
   // A fixed order gives the policy the same inputs regardless of completion order.
-  for (let offset = 0; offset < providers.length; offset += concurrency) {
+  for (let offset = 0; offset < selected.length; offset += concurrency) {
     if (context.signal.aborted || performance.now() >= context.expiresAt) break;
     if (!(await context.canStart())) break;
     context.signal.throwIfAborted();
     if (performance.now() >= context.expiresAt) break;
-    const group = providers.slice(offset, offset + concurrency);
+    const group = selected.slice(offset, offset + concurrency);
     results.push(
       ...(await Promise.all(
-        group.map((provider) => lookup(provider, input, context)),
+        group.map(async (provider) => {
+          const result = await lookup(provider, input, context);
+          if (selection) await selection.save(result);
+          return result;
+        }),
       )),
     );
   }
-  return { attempts: results, complete: results.length === providers.length };
+  return { attempts: results, complete: results.length === selected.length };
+}
+
+export function providerField(name: ProviderAttempt["provider"]) {
+  return providers.find(({ name: provider }) => provider === name)!.field;
 }
