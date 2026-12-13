@@ -61,6 +61,10 @@ import { AssessmentIdempotencyConflict } from "./persistence/assessment-acceptan
 import { DemoGenerationUnavailable } from "./persistence/demo-session";
 import { policyDefinitionBytes } from "./assessments/policy";
 import type { createCoordinatedDemo } from "./demo/coordinated";
+import {
+  parseOperationsWindow,
+  type OperationsAnalytics,
+} from "./analytics/operations";
 
 export interface AppDependencies {
   checkReadiness: () => Promise<unknown>;
@@ -84,6 +88,7 @@ export interface AppDependencies {
   };
   simulations?: Simulations;
   feedback?: { store: FeedbackStore; authorize?: AuthorizeService };
+  operationsAnalytics?: OperationsAnalytics;
   coordinatedDemo?: ReturnType<typeof createCoordinatedDemo>;
 }
 
@@ -256,6 +261,35 @@ class FeedbackAdminController {
       scope,
       parseFeedbackWindow(days, maturityDays),
     );
+  }
+}
+
+@Controller("v1/admin/analytics")
+class OperationsAnalyticsController {
+  constructor(
+    @Inject(APP_DEPENDENCIES) private readonly dependencies: AppDependencies,
+  ) {}
+
+  @Get()
+  @Header("Cache-Control", "no-store")
+  async report(@Req() request: Request, @Query() query: unknown) {
+    const { operator, reviews, operationsAnalytics } = this.dependencies;
+    if (!operator || !reviews || !operationsAnalytics)
+      throw new AssessmentProblem(404, "ANALYTICS_NOT_FOUND");
+    const authorization = await operator.authorize(request, ["risk-analyst"]);
+    if ("status" in authorization) {
+      const codes = {
+        401: "OPERATOR_LOGIN_REQUIRED",
+        403: "ANALYTICS_FORBIDDEN",
+        503: "ANALYTICS_UNAVAILABLE",
+      };
+      throw new AssessmentProblem(
+        authorization.status,
+        codes[authorization.status],
+      );
+    }
+    const scope = await reviews.authorize(authorization.subject);
+    return operationsAnalytics(scope, parseOperationsWindow(query));
   }
 }
 
@@ -643,6 +677,7 @@ class SimulationsController {
     SimulationsController,
     FeedbackController,
     FeedbackAdminController,
+    OperationsAnalyticsController,
     CoordinatedDemoController,
   ],
 })
@@ -693,10 +728,14 @@ export async function createApp(
       const demoRoute = /^\/internal\/demo\/coordinated(?:\/|$)/i.test(
         request.path,
       );
+      const analyticsRoute = /^\/v1\/admin\/analytics(?:\/|$)/i.test(
+        request.path,
+      );
       if (
         !simulationRoute &&
         !feedbackRoute &&
         !demoRoute &&
+        !analyticsRoute &&
         !/^\/(?:v1\/admin\/(?:review-cases|policies)|(?:v1|internal)\/assessments)(?:\/|$)/i.test(
           request.path,
         )
@@ -717,25 +756,29 @@ export async function createApp(
         else if (status === 404)
           problem = new AssessmentProblem(
             404,
-            feedbackRoute
-              ? "FEEDBACK_NOT_FOUND"
-              : simulationRoute
-                ? "SIMULATION_NOT_FOUND"
-                : policyRoute
-                  ? "POLICY_NOT_FOUND"
-                  : "ASSESSMENT_NOT_FOUND",
+            analyticsRoute
+              ? "ANALYTICS_NOT_FOUND"
+              : feedbackRoute
+                ? "FEEDBACK_NOT_FOUND"
+                : simulationRoute
+                  ? "SIMULATION_NOT_FOUND"
+                  : policyRoute
+                    ? "POLICY_NOT_FOUND"
+                    : "ASSESSMENT_NOT_FOUND",
           );
       }
       if (!(problem instanceof AssessmentProblem)) {
-        const code = feedbackRoute
-          ? "FEEDBACK_UNAVAILABLE"
-          : simulationRoute
-            ? "SIMULATION_UNAVAILABLE"
-            : policyRoute
-              ? "POLICY_UNAVAILABLE"
-              : request.path.startsWith("/v1/admin/")
-                ? "REVIEW_UNAVAILABLE"
-                : "ASSESSMENT_UNAVAILABLE";
+        const code = analyticsRoute
+          ? "ANALYTICS_UNAVAILABLE"
+          : feedbackRoute
+            ? "FEEDBACK_UNAVAILABLE"
+            : simulationRoute
+              ? "SIMULATION_UNAVAILABLE"
+              : policyRoute
+                ? "POLICY_UNAVAILABLE"
+                : request.path.startsWith("/v1/admin/")
+                  ? "REVIEW_UNAVAILABLE"
+                  : "ASSESSMENT_UNAVAILABLE";
         dependencies.logger.warn({ code }, "Assessment operation failed");
         problem = new AssessmentProblem(503, code);
       }

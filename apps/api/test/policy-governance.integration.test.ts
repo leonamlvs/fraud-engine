@@ -19,7 +19,11 @@ import {
   providerPolicy,
 } from "../src/assessments/policy-v2";
 import { workflowPipelineVersion } from "../src/assessments/workflow-definition";
-import type { ValidatedAssessment } from "../src/persistence/assessment-acceptance";
+import {
+  acceptAssessment,
+  type ValidatedAssessment,
+} from "../src/persistence/assessment-acceptance";
+import type { IntegrationScope } from "../src/persistence/integration-scope";
 import { withTenantTransaction } from "../src/persistence/tenant-context";
 import { createRuntime } from "../src/runtime";
 import { workflowPolicy } from "./fixtures/policy-workflow";
@@ -30,6 +34,7 @@ const issuer = `http://127.0.0.1:${process.env.KEYCLOAK_PORT ?? "8182"}/realms/f
 const api = origin + "/v1/admin/policies";
 const simulationApi = origin + "/v1/simulations";
 const subjects = {
+  analyst: "389f5c52-ff38-4dbf-9f37-f2089bbbc6f3",
   author: "61065d72-975d-4288-9087-f4291a350b3e",
   approver: "db6b7b6b-977d-464c-939a-8ef308fa4250",
   publisher: "6a150ade-0a88-4dd8-afa1-77808c27a26a",
@@ -39,6 +44,10 @@ const scope = {
   tenantId: demoTenants.a,
   integrationId: "policy-test-" + randomUUID(),
   demo: null,
+};
+const operationsScope = {
+  ...scope,
+  integrationId: "operations-test-" + randomUUID(),
 };
 function cases(expected: "APPROVE" | "DECLINE") {
   return [
@@ -137,6 +146,7 @@ let appDb: Knex;
 let runtime: ReturnType<typeof createRuntime>;
 let directory: string;
 let grantsFile: string;
+let reviewGrantsFile: string;
 
 function database(name: string) {
   const value = process.env[name];
@@ -162,7 +172,13 @@ beforeAll(async () => {
   appDb = knex({ client: "pg", connection: runtimeUrl });
   directory = await mkdtemp(join(tmpdir(), "fe-policy-"));
   grantsFile = join(directory, "policy-grants.json");
+  reviewGrantsFile = join(directory, "review-grants.json");
   await grant();
+  await writeFile(
+    reviewGrantsFile,
+    JSON.stringify([{ ...operationsScope, subject: subjects.analyst }]),
+    { mode: 0o600 },
+  );
   runtime = createRuntime({
     DATABASE_URL: runtimeUrl,
     ADMIN_PUBLIC_ORIGIN: origin,
@@ -170,6 +186,7 @@ beforeAll(async () => {
     KEYCLOAK_OPERATOR_CLIENT_SECRET:
       process.env.KEYCLOAK_OPERATOR_CLIENT_SECRET,
     ADMIN_POLICY_GRANTS_FILE: grantsFile,
+    ADMIN_REVIEW_GRANTS_FILE: reviewGrantsFile,
     NODE_ENV: "test",
   });
   app = await createApp(runtime);
@@ -184,6 +201,7 @@ afterAll(async () => {
   await Promise.all([admin?.destroy(), appDb?.destroy()]);
   if (directory) {
     await rm(grantsFile, { force: true });
+    await rm(reviewGrantsFile, { force: true });
     await rmdir(directory);
   }
 });
@@ -267,6 +285,198 @@ function payload(): ValidatedAssessment {
   };
 }
 
+test("operations analytics shows the assigned operational cohort, provider attempts and review SLA", async () => {
+  const endpoint = origin + "/v1/admin/analytics";
+  expect((await fetch(endpoint)).status).toBe(401);
+  const submit = (input: ValidatedAssessment) =>
+    runtime.assessments.create(operationsScope, randomUUID(), input);
+  const card = {
+    paymentId: "card",
+    method: "CARD",
+    amountMinor: 1000,
+    instrumentRef: "synthetic-card-01",
+  } as const;
+  const pix = { paymentId: "pix", method: "PIX", amountMinor: 1000 } as const;
+  await submit(payload());
+  await submit({
+    ...payload(),
+    payments: [card, pix],
+    context: { deviceRef: "synthetic-device-blocked" },
+  });
+  const resolved = await submit({
+    ...payload(),
+    customerRef: "synthetic-bureau-adverse",
+  });
+  const overdue = await submit({
+    ...payload(),
+    customerRef: "synthetic-bureau-adverse",
+    totalMinor: 1000,
+    payments: [pix],
+  });
+  await submit({ ...payload(), context: {} });
+  for (let attempt = 0; attempt < 5; attempt++)
+    expect(await runtime.assessments.runNext(operationsScope)).toBe(true);
+  await submit(payload());
+  const cancelled = await submit(payload());
+  expect(
+    await runtime.assessments.cancel(operationsScope, cancelled.assessmentId),
+  ).toBe(true);
+
+  await admin.transaction(async (trx) => {
+    await trx("assessment_acceptance")
+      .where("assessment_id", overdue.assessmentId)
+      .update({
+        accepted_at: trx.raw("statement_timestamp() - interval '1 hour'"),
+      });
+    await trx("review_case")
+      .where("assessment_id", overdue.assessmentId)
+      .update({
+        opened_at: trx.raw("statement_timestamp() - interval '30 minutes'"),
+        sla_at: trx.raw("statement_timestamp() - interval '15 minutes'"),
+      });
+  });
+  const demo = { sessionId: randomUUID(), generation: 1 };
+  await admin("demo_session_local").insert({
+    tenant_id: operationsScope.tenantId,
+    session_id: demo.sessionId,
+    current_generation: 1,
+    state: "READY",
+    seed_version: "test",
+    expires_at: admin.raw("statement_timestamp() + interval '10 minutes'"),
+  });
+  const legacy = (context: IntegrationScope) =>
+    acceptAssessment(
+      appDb,
+      {
+        ...context,
+        payload: payload(),
+        idempotencyKey: randomUUID(),
+        expiresAt: new Date("2099-01-01T00:00:00Z"),
+      },
+      async () => {},
+    );
+  const old = await legacy(operationsScope);
+  await admin("assessment_acceptance")
+    .where("assessment_id", old.assessmentId)
+    .update({
+      accepted_at: admin.raw("statement_timestamp() - interval '8 days'"),
+    });
+  await legacy({ ...operationsScope, tenantId: demoTenants.b });
+  await legacy({ ...operationsScope, integrationId: "other-" + randomUUID() });
+  await legacy({ ...operationsScope, demo });
+
+  const analyst = await login(
+    "synthetic-analyst-a",
+    "KEYCLOAK_OPERATOR_PASSWORD",
+  );
+  try {
+    const action = (data: unknown) =>
+      analyst.request.post(
+        origin + "/v1/admin/review-cases/" + resolved.assessmentId + "/actions",
+        { headers: { Origin: origin }, data },
+      );
+    const claim = await action({ action: "claim" });
+    expect(claim.status()).toBe(200);
+    const { fence } = await claim.json();
+    expect(
+      (
+        await action({
+          action: "resolve",
+          fence,
+          decision: "APPROVE",
+          justification: "Synthetic operations report",
+        })
+      ).status(),
+    ).toBe(200);
+
+    const sevenDays = await analyst.request.get(endpoint + "?days=7");
+    expect(sevenDays.status()).toBe(200);
+    expect(sevenDays.headers()["cache-control"]).toBe("no-store");
+    const report = await sevenDays.json();
+    expect(report.overview).toMatchObject({
+      accepted: 7,
+      approved: 2,
+      declined: 1,
+      enteredReview: 2,
+      awaitingReview: 1,
+      awaitingDecision: 1,
+      errors: 1,
+      cancelled: 1,
+      decisionSamples: 4,
+    });
+    expect(report.overview.firstDecisionP95Ms).toBeGreaterThan(0);
+    expect(
+      report.byMethod.map(
+        ({ label, accepted }: { label: string; accepted: number }) => [
+          label,
+          accepted,
+        ],
+      ),
+    ).toEqual([
+      ["CARD", 5],
+      ["MIXED", 1],
+      ["PIX", 1],
+    ]);
+    expect(report.byPolicy).toMatchObject([
+      { label: providerPolicy.version, accepted: 7 },
+    ]);
+    expect(report.providers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          provider: "device",
+          calls: 5,
+          failures: 1,
+          circuitOpen: 0,
+          p95Ms: expect.any(Number),
+        }),
+      ]),
+    );
+    expect(report.queues).toEqual([
+      {
+        queue: "default",
+        backlog: 1,
+        overdue: 1,
+        resolved: 1,
+        slaSamples: 1,
+        withinSla: 1,
+      },
+    ]);
+    expect((await analyst.request.get(endpoint + "?days=91")).status()).toBe(
+      400,
+    );
+    expect(
+      (
+        await analyst.request.get(endpoint + "?tenantId=" + demoTenants.b)
+      ).status(),
+    ).toBe(400);
+
+    await analyst.getByRole("tab", { name: "Operação" }).click();
+    await browserExpect(
+      analyst.getByRole("heading", { name: "Análise operacional" }),
+    ).toBeVisible();
+    await browserExpect(
+      analyst.getByRole("heading", { name: "Filas de revisão" }),
+    ).toBeVisible();
+    await browserExpect(
+      analyst
+        .getByRole("table", { name: "Filas de revisão" })
+        .getByRole("cell", { name: "100% (1/1)", exact: true }),
+    ).toBeVisible();
+    await analyst.setViewportSize({ width: 375, height: 800 });
+    await browserExpect
+      .poll(() => analyst.evaluate(() => document.documentElement.scrollWidth))
+      .toBeLessThanOrEqual(375);
+    await analyst.getByRole("combobox", { name: "Janela operacional" }).click();
+    await analyst.getByText("30 dias de histórico", { exact: true }).click();
+    await browserExpect(
+      analyst.getByText("25% (2/8)", { exact: true }).first(),
+    ).toBeVisible();
+  } finally {
+    await analyst.close();
+    await runtime.assessments.runNext(operationsScope);
+  }
+}, 45_000);
+
 test("Keycloak operators propose, approve and activate policies with a permanent audit", async () => {
   const [author, reviewer, publisher, buyer] = await Promise.all([
     login("synthetic-policy-author", "KEYCLOAK_POLICY_AUTHOR_PASSWORD"),
@@ -277,7 +487,10 @@ test("Keycloak operators propose, approve and activate policies with a permanent
   await get(buyer, "", 403);
   expect(
     (await author.request.get(origin + "/v1/admin/review-cases")).status(),
-  ).toBe(404);
+  ).toBe(403);
+  expect(
+    (await author.request.get(origin + "/v1/admin/analytics")).status(),
+  ).toBe(403);
   const initial = (await get(author)).active;
   expect(initial.version).toBe(providerPolicy.version);
   expect(Buffer.byteLength(JSON.stringify(candidate(25)))).toBeGreaterThan(

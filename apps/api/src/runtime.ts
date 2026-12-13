@@ -31,6 +31,7 @@ import { createCallbackRelay, loadCallbackTargets } from "./messaging/callback";
 import { createRuntimeTracing } from "./telemetry";
 import { createCoordinatedDemo } from "./demo/coordinated";
 import { DemoGenerationUnavailable } from "./persistence/demo-session";
+import { createOperationsAnalytics } from "./analytics/operations";
 
 export const serviceName = "fraud-engine-api";
 
@@ -333,6 +334,9 @@ export function createRuntime(
     assessmentAccess,
     operator,
     reviews,
+    operationsAnalytics: reviews
+      ? createOperationsAnalytics(database)
+      : undefined,
     governance,
     simulations: governance ? createSimulations(database) : undefined,
     feedback: {
