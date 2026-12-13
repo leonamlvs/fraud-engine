@@ -371,6 +371,23 @@ class CoordinatedDemoController {
     return demo.assessments.create(scope, key, parseAssessment(input));
   }
 
+  @Post("generations/:generation/policy-comparison")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  async comparePolicies(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("generation") generation: string,
+    @Body() input: unknown,
+  ) {
+    const demo = this.demo();
+    const scope = await demo.scope(headers, sessionId, generation);
+    return demo.comparePolicies(
+      { tenantId: scope.tenantId, ...scope.demo },
+      input,
+    );
+  }
+
   @Get("generations/:generation/assessments/:id")
   @Header("Cache-Control", "no-store")
   async read(
