@@ -216,6 +216,19 @@ export function createRuntime(
         "Assessment scheduler will retry",
       ),
   );
+  const retention = coordinated
+    ? background(
+        5000,
+        async () => {
+          await database.raw("SELECT public.purge_coordinated_demo_batch()");
+        },
+        () =>
+          logger.warn(
+            { code: "DEMO_RETENTION_FAILED" },
+            "Demo retention sweep will retry",
+          ),
+      )
+    : undefined;
 
   const publisher =
     endpoint &&
@@ -332,6 +345,7 @@ export function createRuntime(
     },
     startAssessments() {
       scheduler.start();
+      retention?.start();
       if (relay) relay.start();
       callback?.start();
     },
@@ -344,6 +358,7 @@ export function createRuntime(
     async close() {
       await Promise.all([
         scheduler.close(),
+        retention?.close(),
         relay && relay.close(),
         consumer && consumer.close(),
         callback?.close(),
