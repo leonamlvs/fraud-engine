@@ -287,7 +287,21 @@ export function createAssessmentStore(
             technicalError("SNAPSHOT_UNAVAILABLE"),
           );
         },
-      );
+      ).catch((error: unknown) => {
+        if (error && typeof error === "object" && "code" in error) {
+          if (error.code === "P0101")
+            throw new AssessmentProblem(
+              429,
+              "ASSESSMENT_GENERATION_QUOTA_EXCEEDED",
+            );
+          if (error.code === "P0102")
+            throw new AssessmentProblem(
+              429,
+              "ASSESSMENT_SESSION_QUOTA_EXCEEDED",
+            );
+        }
+        throw error;
+      });
       return { ...details(accepted.assessmentId), status: "RECEIVED" as const };
     },
     read(
