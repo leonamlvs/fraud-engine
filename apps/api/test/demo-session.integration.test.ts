@@ -238,6 +238,64 @@ test("coordinated expiry is restricted to the authorized tenant and owner", asyn
   });
 });
 
+test("retention drains a bounded tenant batch and preserves the other tenant's shared quota", async () => {
+  const a = await register(tenantA, { state: "EXPIRED" });
+  const b = await register(tenantB, { sessionId: a.sessionId });
+  const scope = { session_id: a.sessionId };
+  const inbox = (tenant: string) =>
+    admin("public.inbox").where({ ...scope, tenant_id: tenant });
+  const usage = () => admin("public.demo_assessment_usage").where(scope);
+  const sessions = (tenant: string) =>
+    admin("public.demo_session_local").where({ ...scope, tenant_id: tenant });
+  const collect = () =>
+    runtime.raw("SELECT public.purge_coordinated_demo_batch()");
+  try {
+    for (const tenant of [tenantA, tenantB])
+      await admin.raw(
+        `
+        INSERT INTO public.inbox (tenant_id, session_id, generation, integration_id, consumer_id, message_id, canonical_hash)
+        SELECT ?, ?, 1, 'test-retention', 'test-retention', gen_random_uuid(), repeat('a', 64)
+        FROM generate_series(1, 130)`,
+        [tenant, a.sessionId],
+      );
+    await usage().insert({ ...scope, generation: 0, accepted: 12 });
+    await sessions(tenantA).update({
+      coordinator_hash: "a".repeat(64),
+      expires_at: admin.raw("statement_timestamp() - interval '25 hours'"),
+      expired_at: admin.raw("statement_timestamp() - interval '23 hours'"),
+    });
+    await collect();
+    expect(await inbox(tenantA).pluck("message_id")).toHaveLength(130);
+    await sessions(tenantA).update({
+      expired_at: admin.raw("statement_timestamp() - interval '25 hours'"),
+    });
+    await collect();
+    expect(await inbox(tenantA).pluck("message_id")).toHaveLength(2);
+    expect(await sessions(tenantA).first("session_id")).toBeDefined();
+    await collect();
+    expect(await sessions(tenantA).first("session_id")).toBeUndefined();
+    expect(await inbox(tenantA).pluck("message_id")).toHaveLength(0);
+    expect(await inbox(tenantB).pluck("message_id")).toHaveLength(130);
+    expect(await usage().pluck("accepted")).toEqual(["12"]);
+    await expect(
+      withReadyDemoGeneration(runtime, b, async () => true),
+    ).resolves.toBe(true);
+
+    await sessions(tenantB).update({
+      state: "EXPIRED",
+      coordinator_hash: "b".repeat(64),
+      expires_at: admin.raw("statement_timestamp() - interval '25 hours'"),
+    });
+    await collect();
+    await collect();
+    expect(await sessions(tenantB).first("session_id")).toBeUndefined();
+    expect(await usage().pluck("accepted")).toEqual([]);
+  } finally {
+    await admin("public.inbox").where(scope).delete();
+    await usage().delete();
+  }
+});
+
 test("a request waiting behind a fence cannot write after the generation advances", async () => {
   const scope = await register(tenantA);
   const independent = await register(tenantB, { sessionId: scope.sessionId });
