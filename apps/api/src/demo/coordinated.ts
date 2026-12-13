@@ -17,6 +17,7 @@ import {
 import { withTenantTransaction } from "../persistence/tenant-context";
 import { serviceContext, type AuthorizeService } from "../service-auth";
 import { compareSyntheticPolicies } from "../simulations/compare";
+import { runGovernanceFixture } from "./policy-governance";
 
 const phases = { prepare: 1, seed: 2, activate: 3 } as const;
 const sentinel = "00000000-0000-0000-0000-000000000000";
@@ -65,6 +66,14 @@ export function createCoordinatedDemo(
 
   return {
     assessments,
+    async exerciseGovernance(scope: DemoGeneration, input: unknown) {
+      if (!isRecord(input) || Object.keys(input).length !== 0) throw invalid();
+      return {
+        sessionId: scope.sessionId,
+        generation: scope.generation,
+        ...(await runGovernanceFixture(db, scope)),
+      };
+    },
     async comparePolicies(scope: DemoGeneration, input: unknown) {
       const review = providerPolicy.definition.thresholds.review;
       if (
