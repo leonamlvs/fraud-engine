@@ -8,8 +8,15 @@ import {
   uuid,
 } from "../assessments/input";
 import type { AssessmentStore } from "../assessments/store";
+import { initialPolicy } from "../assessments/policy-v1";
+import { providerPolicy } from "../assessments/policy-v2";
+import {
+  type DemoGeneration,
+  withReadyDemoGeneration,
+} from "../persistence/demo-session";
 import { withTenantTransaction } from "../persistence/tenant-context";
 import { serviceContext, type AuthorizeService } from "../service-auth";
+import { compareSyntheticPolicies } from "../simulations/compare";
 
 const phases = { prepare: 1, seed: 2, activate: 3 } as const;
 const sentinel = "00000000-0000-0000-0000-000000000000";
@@ -58,6 +65,46 @@ export function createCoordinatedDemo(
 
   return {
     assessments,
+    async comparePolicies(scope: DemoGeneration, input: unknown) {
+      const review = providerPolicy.definition.thresholds.review;
+      if (
+        !isRecord(input) ||
+        Object.keys(input).length !== 1 ||
+        typeof input.declineThreshold !== "number" ||
+        !Number.isInteger(input.declineThreshold) ||
+        input.declineThreshold <= review ||
+        input.declineThreshold > 100
+      )
+        throw invalid();
+      await withReadyDemoGeneration(db, scope, async () => {});
+      const comparison = compareSyntheticPolicies(
+        initialPolicy,
+        {
+          ...providerPolicy,
+          definition: {
+            ...providerPolicy.definition,
+            thresholds: { review, decline: input.declineThreshold },
+          },
+        },
+        { size: 1000 },
+      );
+      await withReadyDemoGeneration(db, scope, async () => {});
+      const summarize = (policy: typeof comparison.a) => ({
+        version: policy.version,
+        counts: policy.counts,
+        confusionMatrix: policy.confusionMatrix,
+        scoreDistribution: policy.scoreDistribution,
+        reasons: policy.reasons,
+      });
+      return {
+        sessionId: scope.sessionId,
+        generation: scope.generation,
+        declineThreshold: input.declineThreshold,
+        dataset: comparison.dataset,
+        a: summarize(comparison.a),
+        b: summarize(comparison.b),
+      };
+    },
     async expire(headers: IncomingHttpHeaders, rawSession: string) {
       const { tenantId, owner } = await identity(headers);
       const sessionId = sessionKey(rawSession);

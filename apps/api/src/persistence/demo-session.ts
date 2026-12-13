@@ -3,7 +3,7 @@ import { withTenantTransaction } from "./tenant-context";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-type DemoGeneration = Readonly<{
+export type DemoGeneration = Readonly<{
   tenantId: string;
   sessionId: string;
   generation: number;
