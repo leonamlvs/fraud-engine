@@ -46,6 +46,12 @@ afterAll(async () => {
     if (admin) {
       if (probeCreated)
         await admin.schema.withSchema("public").dropTable(probe);
+      const sessions = await admin("public.demo_session_local")
+        .whereIn("tenant_id", [tenantA, tenantB])
+        .pluck("session_id");
+      await admin("public.demo_assessment_usage")
+        .whereIn("session_id", sessions)
+        .delete();
       for (const table of [
         "idempotency_record",
         "assessment_acceptance",
@@ -114,8 +120,7 @@ function effects(input: Request) {
     .where("order_id", input.payload.externalOrderId);
 }
 
-async function session(tenantId: string) {
-  const sessionId = randomUUID();
+async function session(tenantId: string, sessionId = randomUUID()) {
   await admin("public.demo_session_local").insert({
     tenant_id: tenantId,
     session_id: sessionId,
@@ -126,6 +131,83 @@ async function session(tenantId: string) {
   });
   return { sessionId, generation: 1 };
 }
+
+test("demo assessment quotas are cumulative across tenants and charge only committed acceptances", async () => {
+  const demo = await session(tenantA);
+  await session(tenantB, demo.sessionId);
+  const scope = { session_id: demo.sessionId };
+  const load = (generation: number, count: number) =>
+    admin.raw(
+      `INSERT INTO public.assessment_acceptance
+        (assessment_id, tenant_id, session_id, generation, integration_id,
+         external_order_id, order_version, request_id, canonical_hash, expires_at)
+       SELECT gen_random_uuid(), ?, ?, ?, 'commerce-integration',
+         gen_random_uuid()::text, 1, gen_random_uuid()::text, repeat('a', 64),
+         clock_timestamp() + interval '1 hour'
+       FROM generate_series(1, ?::integer)`,
+      [tenantA, demo.sessionId, generation, count],
+    );
+
+  await load(1, 299);
+  const first = { ...request(), demo };
+  const second = { ...request(), demo, tenantId: tenantB };
+  const result = await Promise.allSettled([
+    acceptAssessment(runtime, first, effect(first)),
+    acceptAssessment(runtime, second, effect(second)),
+  ]);
+  const winner = result[0].status === "fulfilled" ? 0 : 1;
+  const loser = winner === 0 ? 1 : 0;
+  const receipt = result[winner];
+  assert(receipt.status === "fulfilled");
+  const accepted = winner === 0 ? first : second;
+  const rejected = loser === 0 ? first : second;
+  expect(result[loser]).toMatchObject({
+    status: "rejected",
+    reason: { code: "P0101" },
+  });
+  expect(await receipts(rejected)).toEqual([]);
+  expect(await effects(rejected)).toEqual([]);
+  expect(
+    await admin("public.idempotency_record").where(
+      "key",
+      rejected.idempotencyKey,
+    ),
+  ).toEqual([]);
+  const replay = { ...accepted, idempotencyKey: randomUUID() };
+  await expect(
+    acceptAssessment(runtime, replay, effect(replay)),
+  ).resolves.toEqual(receipt.value);
+  await expect(
+    acceptAssessment(
+      runtime,
+      { ...accepted, payload: request().payload },
+      effect(accepted),
+    ),
+  ).rejects.toBeInstanceOf(AssessmentIdempotencyConflict);
+
+  for (const generation of [2, 3]) await load(generation, 300);
+  await admin("public.demo_session_local")
+    .where(scope)
+    .update({ current_generation: 4 });
+  const exhausted = {
+    ...request(),
+    demo: { ...demo, generation: 4 },
+    tenantId: tenantB,
+  };
+  await expect(
+    acceptAssessment(runtime, exhausted, effect(exhausted)),
+  ).rejects.toMatchObject({ code: "P0102" });
+  expect(await effects(exhausted)).toEqual([]);
+  expect(
+    await admin("public.demo_assessment_usage")
+      .where(scope)
+      .orderBy("generation")
+      .pluck("accepted"),
+  ).toEqual(["900", "300", "300", "300"]);
+  await expect(
+    runtime("public.demo_assessment_usage").select(),
+  ).rejects.toMatchObject({ code: "42501" });
+});
 
 test("an equivalent second key is stored and replays the original receipt after response loss", async () => {
   const input = request();
