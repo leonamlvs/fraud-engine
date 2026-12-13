@@ -18,6 +18,7 @@ import { createRoot } from "react-dom/client";
 import { currency, dateTime, Panel, request, type Language } from "./panel";
 import { Policies } from "./policies";
 import { FeedbackAnalytics } from "./feedback";
+import { OperationalAnalytics } from "./operational-analytics";
 import { Simulations } from "./simulations";
 import "./styles.css";
 
@@ -425,6 +426,11 @@ if (root)
             key: "review",
             label: lang === "pt" ? "Mesa de revisão" : "Review desk",
             children: <Desk lang={lang} />,
+          });
+          views.push({
+            key: "operations",
+            label: lang === "pt" ? "Operação" : "Operations",
+            children: <OperationalAnalytics lang={lang} />,
           });
           views.push({
             key: "feedback",
