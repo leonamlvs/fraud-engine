@@ -144,13 +144,14 @@ export function createFeedbackStore(db: Knex) {
     analytics(
       context: IntegrationScope,
       window: ReturnType<typeof parseFeedbackWindow>,
+      asOf?: Date,
     ) {
       return withIntegrationTransaction(db, context, async (trx) => {
         const {
           rows: [cohort],
         } = await trx.raw<{ rows: Cohort[] }>(
           `
-          WITH clock AS (SELECT statement_timestamp() AS now), eligible AS (
+          WITH clock AS (SELECT coalesce(?::timestamptz, statement_timestamp()) AS now), eligible AS (
             SELECT acceptance.assessment_id, result.status, result.decision,
               acceptance.accepted_at <= clock.now - (? * interval '1 day') AS mature,
               initial.payload->>'decision' AS initial_decision,
@@ -178,6 +179,7 @@ export function createFeedbackStore(db: Knex) {
               WHERE source.assessment_id = acceptance.assessment_id
             ) labels ON true
             WHERE acceptance.accepted_at > clock.now - (? * interval '1 day')
+              AND acceptance.accepted_at <= clock.now
           )
           SELECT (SELECT now FROM clock) AS "asOf",
             count(*)::int AS total,
@@ -202,7 +204,7 @@ export function createFeedbackStore(db: Knex) {
             count(*) FILTER (WHERE mature AND label_count = 1 AND status = 'COMPLETED' AND decision = 'APPROVE' AND label = 'FRAUD')::int AS fn
           FROM eligible
         `,
-          [window.maturityDays, window.days],
+          [asOf ?? null, window.maturityDays, window.days],
         );
         if (!cohort) throw new Error("Feedback analytics unavailable");
         const {

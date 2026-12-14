@@ -14,10 +14,12 @@ import {
   type DemoGeneration,
   withReadyDemoGeneration,
 } from "../persistence/demo-session";
+import type { IntegrationScope } from "../persistence/integration-scope";
 import { withTenantTransaction } from "../persistence/tenant-context";
 import { serviceContext, type AuthorizeService } from "../service-auth";
 import { compareSyntheticPolicies } from "../simulations/compare";
 import { runGovernanceFixture } from "./policy-governance";
+import { exerciseDisputeFeedback } from "./dispute-feedback";
 
 const phases = { prepare: 1, seed: 2, activate: 3 } as const;
 const sentinel = "00000000-0000-0000-0000-000000000000";
@@ -66,6 +68,16 @@ export function createCoordinatedDemo(
 
   return {
     assessments,
+    async exerciseDispute(
+      scope: IntegrationScope & { demo: NonNullable<IntegrationScope["demo"]> },
+      input: unknown,
+    ) {
+      return {
+        sessionId: scope.demo.sessionId,
+        generation: scope.demo.generation,
+        ...(await exerciseDisputeFeedback(db, assessments, scope, input)),
+      };
+    },
     async exerciseGovernance(scope: DemoGeneration, input: unknown) {
       if (!isRecord(input) || Object.keys(input).length !== 0) throw invalid();
       return {

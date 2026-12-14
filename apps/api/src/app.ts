@@ -439,6 +439,22 @@ class CoordinatedDemoController {
     );
   }
 
+  @Post("generations/:generation/dispute-feedback")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  async exerciseDispute(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("generation") generation: string,
+    @Body() input: unknown,
+  ) {
+    const demo = this.demo();
+    return demo.exerciseDispute(
+      await demo.scope(headers, sessionId, generation),
+      input,
+    );
+  }
+
   @Get("generations/:generation/assessments/:id")
   @Header("Cache-Control", "no-store")
   async read(
