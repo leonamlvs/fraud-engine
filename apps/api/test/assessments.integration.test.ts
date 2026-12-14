@@ -22,6 +22,7 @@ import {
   createDispatch,
 } from "../src/assessments/dispatch";
 import { evaluateSnapshot } from "../src/assessments/evaluation";
+import { exerciseDisputeFeedback } from "../src/demo/dispute-feedback";
 import { DemoGenerationUnavailable } from "../src/persistence/demo-session";
 import { withTenantTransaction } from "../src/persistence/tenant-context";
 import {
@@ -49,6 +50,7 @@ const feedbackScope = {
   integrationId: "feedback-test-" + randomUUID(),
 };
 const demoSessions = [randomUUID(), randomUUID()];
+const disputeSession = randomUUID();
 const coordinatedScope = {
   ...scopeA,
   integrationId: "coordination-test-" + randomUUID(),
@@ -187,6 +189,10 @@ afterAll(async () => {
           scopeB.integrationId,
           feedbackScope.integrationId,
           coordinatedScope.integrationId,
+          ...(await trx("assessment_acceptance")
+            .where({ session_id: disputeSession })
+            .distinct()
+            .pluck<string[]>("integration_id")),
         ];
         const executions = await trx("assessment_execution")
           .whereIn("integration_id", integrations)
@@ -226,7 +232,11 @@ afterAll(async () => {
           .where({ session_id: coordinatedSession })
           .delete();
         await trx("demo_session_local")
-          .whereIn("session_id", [...demoSessions, coordinatedSession])
+          .whereIn("session_id", [
+            ...demoSessions,
+            coordinatedSession,
+            disputeSession,
+          ])
           .delete();
       });
     }
@@ -558,6 +568,84 @@ test("late feedback corrects mature rates without altering decisions or crossing
       .update({ revision: 5 }),
   ).rejects.toMatchObject({ code: "42501" });
 }, 15_000);
+
+test("demo feedback records a dispute after approval and replays the same observations", async () => {
+  const scope = {
+    ...coordinatedScope,
+    demo: { sessionId: disputeSession, generation: 1 },
+  };
+  await admin("demo_session_local").insert({
+    tenant_id: scope.tenantId,
+    session_id: disputeSession,
+    current_generation: 1,
+    state: "READY",
+    seed_version: "test",
+    expires_at: admin.raw("statement_timestamp() + interval '10 minutes'"),
+  });
+  const runId = randomUUID();
+  const run = () =>
+    exerciseDisputeFeedback(appDb, runtime.assessments, scope, { runId });
+  expect(await run()).toEqual({ state: "PENDING" });
+  const acceptance = await admin("assessment_acceptance")
+    .where({ session_id: disputeSession })
+    .first();
+  expect(
+    await runtime.assessments.runNext({
+      ...scope,
+      integrationId: acceptance.integration_id,
+    }),
+  ).toBe(true);
+  const decision = () =>
+    admin("assessment_result")
+      .where({ assessment_id: acceptance.assessment_id })
+      .first();
+  const original = await decision();
+  const report = await run();
+  expect(report).toEqual({
+    state: "COMPLETE",
+    assessmentId: acceptance.assessment_id,
+    decision: { value: "APPROVE", version: 1, unchanged: true },
+    snapshots: [
+      {
+        disputes: 0,
+        lostDisputes: 0,
+        labeled: 0,
+        matureAssessments: 1,
+        falseNegatives: 0,
+      },
+      {
+        disputes: 1,
+        lostDisputes: 0,
+        labeled: 0,
+        matureAssessments: 1,
+        falseNegatives: 0,
+      },
+      {
+        disputes: 1,
+        lostDisputes: 1,
+        labeled: 1,
+        matureAssessments: 1,
+        falseNegatives: 1,
+      },
+    ],
+  });
+  expect(await run()).toEqual(report);
+  expect(
+    await admin("feedback_revision")
+      .where({ session_id: disputeSession })
+      .orderBy("revision")
+      .pluck("revision"),
+  ).toEqual([1, 2]);
+  expect(await decision()).toEqual(original);
+  await expect(
+    exerciseDisputeFeedback(
+      appDb,
+      runtime.assessments,
+      { ...scope, demo: { ...scope.demo, generation: 2 } },
+      { runId },
+    ),
+  ).rejects.toThrow(DemoGenerationUnavailable);
+});
 
 test("HTTP rejects invalid scope, tenant overrides and malformed or oversized bodies before persistence", async () => {
   const assessment = payload();
