@@ -19,6 +19,8 @@ import {
   providerPolicy,
 } from "../src/assessments/policy-v2";
 import { workflowPipelineVersion } from "../src/assessments/workflow-definition";
+import { governanceFixtureTenant } from "../src/demo/governance-fixture";
+import { runGovernanceFixture } from "../src/demo/policy-governance";
 import {
   acceptAssessment,
   type ValidatedAssessment,
@@ -284,6 +286,50 @@ function payload(): ValidatedAssessment {
     context: { deviceRef: "synthetic-device-01" },
   };
 }
+
+test("the demo governance fixture publishes to a savepoint and preserves the accepted snapshot", async () => {
+  const scope = {
+    tenantId: demoTenants.a,
+    sessionId: randomUUID(),
+    generation: 1,
+  };
+  await admin("demo_session_local").insert({
+    tenant_id: scope.tenantId,
+    session_id: scope.sessionId,
+    current_generation: scope.generation,
+    state: "READY",
+    seed_version: "test",
+    expires_at: admin.raw("statement_timestamp() + interval '10 minutes'"),
+  });
+  const report = await runGovernanceFixture(appDb, scope);
+  expect(report.selfApprovalStatus).toBe(403);
+  expect(report.diff).toEqual([
+    { path: "/thresholds/decline", before: 70, after: 85 },
+  ]);
+  expect(report.pinned).toEqual({
+    pending: "RECEIVED",
+    before: providerPolicy.version,
+    after: report.publishedVersion,
+  });
+  expect(report.publishedVersion).toMatch(/^policy-/);
+  const fixtures = { tenant_id: governanceFixtureTenant };
+  expect(
+    await admin("assessment_policy_active").where(fixtures).pluck("version"),
+  ).toEqual([providerPolicy.version]);
+  expect(
+    await admin("assessment_policy_revision").where(fixtures).pluck("version"),
+  ).toEqual([providerPolicy.version]);
+  for (const table of [
+    "policy_change",
+    "policy_change_audit",
+    "assessment_acceptance",
+    "outbox",
+  ])
+    expect(await admin(table).where(fixtures).first()).toBeUndefined();
+  await expect(
+    runGovernanceFixture(appDb, { ...scope, generation: 2 }),
+  ).rejects.toThrow("Demo session generation is unavailable");
+});
 
 test("operations analytics shows the assigned operational cohort, provider attempts and review SLA", async () => {
   const endpoint = origin + "/v1/admin/analytics";

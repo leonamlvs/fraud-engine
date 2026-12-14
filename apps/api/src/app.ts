@@ -422,6 +422,23 @@ class CoordinatedDemoController {
     );
   }
 
+  @Post("generations/:generation/policy-governance")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  async exerciseGovernance(
+    @Headers() headers: IncomingHttpHeaders,
+    @Param("sessionId") sessionId: string,
+    @Param("generation") generation: string,
+    @Body() input: unknown,
+  ) {
+    const demo = this.demo();
+    const scope = await demo.scope(headers, sessionId, generation);
+    return demo.exerciseGovernance(
+      { tenantId: scope.tenantId, ...scope.demo },
+      input,
+    );
+  }
+
   @Get("generations/:generation/assessments/:id")
   @Header("Cache-Control", "no-store")
   async read(
